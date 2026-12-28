@@ -3,6 +3,7 @@ import { getRedisClient } from '@knowledge/redis';
 export interface TicketData {
   userId: string;
   workspaceId: string;
+  accessRevision: string;
   documentId: string;
 }
 

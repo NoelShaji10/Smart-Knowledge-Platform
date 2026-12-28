@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { api, setAccessToken } from '../lib/api';
+import { api, registerEditSession, setAccessToken } from '../lib/api';
 
 describe('Document API Integration & Auto-Save Capabilities', () => {
   beforeEach(() => {
@@ -87,6 +87,7 @@ describe('Document API Integration & Auto-Save Capabilities', () => {
       json: () => Promise.resolve({ document: updatedDoc }),
     });
 
+    registerEditSession("ws-1", "doc-1", "proof");
     const res = await api.updateDocument('ws-1', 'doc-1', {
       title: 'Updated Title',
       contentText: '<p>Updated Content</p>',

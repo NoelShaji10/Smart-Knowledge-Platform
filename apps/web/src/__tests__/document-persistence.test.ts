@@ -36,6 +36,7 @@ let mockCollabPersistenceState = 'persisted';
 let mockFlushPersistenceCalled = false;
 
 const stableMockProvider = {
+  get canEdit() { return mockCollabStatus === 'connected'; },
   requestPersistenceFlush: () => {
     mockFlushPersistenceCalled = true;
   },
@@ -44,6 +45,7 @@ const stableMockProvider = {
 vi.mock('@/hooks/useCollaboration', () => ({
   useCollaboration: () => ({
     provider: stableMockProvider,
+    editable: mockCollabStatus === 'connected',
     yDoc: null,
     status: mockCollabStatus,
     persistenceState: mockCollabPersistenceState,
@@ -378,6 +380,25 @@ describe('Phase 5 T3: Persistence and Truthful Save-State Model', () => {
       container.remove();
     });
 
+    it.each(['delayed', 'saving', 'error'])('keeps the %s badge until an acknowledged commit', async state => {
+      mockCollabPersistenceState = state;
+      const container = document.createElement('div');
+      const root = createRoot(container);
+      const changes: SaveState[] = [];
+      try {
+        await act(async () => {
+          root.render(React.createElement(DocumentEditor, {
+            workspaceId: 'ws-1', document: baseDoc, collaborative: true,
+            onSaveStateChange: (next: SaveState) => changes.push(next),
+          }));
+        });
+        expect(changes).toContain(state);
+        expect(changes).not.toContain('saved');
+      } finally {
+        await act(async () => root.unmount());
+      }
+    });
+
     it('reports "saved" only when connected AND server confirms persistence', async () => {
       mockCollabStatus = 'connected';
       mockCollabPersistenceState = 'persisted';
@@ -552,7 +573,7 @@ describe('Phase 5 T3: Persistence and Truthful Save-State Model', () => {
       expect(renderStatus('connected', 'editing')).toContain('Connected • Changes pending');
       expect(renderStatus('connected', 'saving')).toContain('Connected • Saving...');
       expect(renderStatus('connected', 'error')).toContain('Connected • Save failed');
-      expect(renderStatus('disconnected', 'editing')).toContain('Disconnected • Changes will sync when reconnected');
+      expect(renderStatus('disconnected', 'editing')).toContain('Disconnected • Unconfirmed changes may be lost');
       expect(renderStatus('disconnected', 'saved')).toContain('Disconnected');
       expect(renderStatus('connecting', 'editing')).toContain('Reconnecting...');
       expect(renderStatus('connected', 'saved', true)).toContain('View Only');

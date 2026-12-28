@@ -58,14 +58,17 @@ export async function withUserContext<T>(
 ): Promise<T> {
   const db = getDb();
   return db.transaction().execute(async (trx) => {
-    await sql`SELECT set_config('app.current_user_id', ${userId}, true)`.execute(trx);
+    await sql`SELECT set_config('app.is_system', 'false', true), set_config('app.current_user_id', ${userId}, true)`.execute(trx);
     return fn(trx);
   });
 }
 
 export async function withSystemContext<T>(
   fn: (db: Kysely<Database>) => Promise<T>,
+  existing?: Kysely<Database>,
 ): Promise<T> {
+  // Join an explicit parent transaction without elevating or replacing its context.
+  if (existing?.isTransaction) return fn(existing);
   const db = getSystemDb();
   return db.transaction().execute(async (trx) => {
     await sql`SELECT set_config('app.is_system', 'true', true)`.execute(trx);

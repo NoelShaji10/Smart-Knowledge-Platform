@@ -1,3 +1,4 @@
+import { liveEdit } from './fixtures/live-edit';
 import { describe, it, expect, beforeAll } from 'vitest';
 import request from 'supertest';
 import { createApiApp } from '../../apps/api-server/src/app';
@@ -149,6 +150,7 @@ describe('Phase 5 — T5: Reliable Permission & Viewer Experience Integration Su
     const resPatch = await request(app)
       .patch(`/api/v1/workspaces/${workspaceId}/documents/${activeDocId}`)
       .set('Authorization', `Bearer ${editorToken}`)
+      .set('X-Edit-Session', (await liveEdit(app, editorToken, workspaceId, activeDocId)).handle)
       .send({ title: 'Editor Renamed Title', contentText: '<p>Editor Updated</p>' });
 
     expect(resPatch.status).toBe(200);
@@ -251,7 +253,7 @@ describe('Phase 5 — T5: Reliable Permission & Viewer Experience Integration Su
       .send({ workspaceId, documentId: activeDocId });
 
     expect(resTicket.status).toBe(403);
-    expect(resTicket.body.error).toContain('Not a workspace member');
+    expect(resTicket.body.error).toBe('Document access denied');
   });
 
   // Scenario G: Archived editor cannot modify or move archived document
@@ -264,7 +266,7 @@ describe('Phase 5 — T5: Reliable Permission & Viewer Experience Integration Su
       .set('Authorization', `Bearer ${editorToken}`)
       .send({ title: 'Hostile Archive Edit' });
 
-    expect(resPatch.status).toBe(500); // Throws Error('Cannot update an archived document')
+    expect(resPatch.status).toBe(403);
 
     // Editor attempts to move archived document -> rejected by backend
     const resMove = await request(app)
@@ -272,7 +274,7 @@ describe('Phase 5 — T5: Reliable Permission & Viewer Experience Integration Su
       .set('Authorization', `Bearer ${editorToken}`)
       .send({ parentId: null });
 
-    expect(resMove.status).toBe(500); // Throws Error('Cannot move an archived document')
+    expect(resMove.status).toBe(403);
 
     // Editor cannot restore from archive
     const resRestore = await request(app)
@@ -375,6 +377,7 @@ describe('Phase 5 — T5: Reliable Permission & Viewer Experience Integration Su
     const resPatch = await request(app)
       .patch(`/api/v1/workspaces/${workspaceId}/documents/${activeDocId}`)
       .set('Authorization', `Bearer ${viewerToken}`)
+      .set('X-Edit-Session', (await liveEdit(app, viewerToken, workspaceId, activeDocId)).handle)
       .send({ title: 'Promoted Viewer Title', contentText: '<p>Promoted Content</p>' });
 
     expect(resPatch.status).toBe(200);
@@ -412,7 +415,7 @@ describe('Phase 5 — T5: Reliable Permission & Viewer Experience Integration Su
     expect(resTicket.status).toBe(403);
     expect(resTicket.body.ticket).toBeUndefined();
     // Non-disclosing RLS policy conceals the document row when role='none'
-    expect(resTicket.body.error).toBe('Document not found');
+    expect(resTicket.body.error).toBe('Document access denied');
   });
 
   // Scenario L: Permission Restoration (override removed)

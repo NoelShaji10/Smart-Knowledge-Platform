@@ -1,3 +1,7 @@
+import { sendProtected } from './access-dispatch';
+import type { VersionGuard } from './version-authority';
+import { randomUUID } from 'node:crypto';
+import { getHeapStatistics } from 'node:v8';
 import type { WebSocket } from 'ws';
 import * as Y from 'yjs';
 export { Y };
@@ -5,16 +9,18 @@ import * as encoding from 'lib0/encoding';
 import * as syncProtocol from 'y-protocols/sync';
 import type { WorkspaceRole, DocumentRole, VersionTrigger } from '@knowledge/types';
 import { getEnv } from '@knowledge/config';
-import { sql } from 'kysely';
 import { withSystemContext } from '@knowledge/database';
 import { withDistributedLock, LockContext, LockOptions, StaleFencingTokenError, LockLostError } from '@knowledge/redis';
-import { loadVersionSnapshot, saveVersionSnapshot, saveRecoverySnapshot, loadRecoverySnapshot } from '@knowledge/storage';
-import { getPgBoss, QUEUE_INDEX_DOCUMENT } from '@knowledge/jobs';
+import { loadVersionSnapshot, loadRecoverySnapshotWithMetadata } from '@knowledge/storage';
 import {
   loadRoomSnapshot,
   persistRecoverySnapshot,
   createVersionCheckpointOnSessionEnd,
-  extractSearchableText,
+  importPlaintext,
+  publishSnapshot,
+  priorOperation,
+  readMetadata,
+  recoveryGeneration,
   extractXmlText,
   getAuthoritativeDefaultType,
 } from './snapshot-service';
@@ -33,17 +39,38 @@ export interface ClientConnection {
   workspaceId: string;
   documentId: string;
   canEdit: boolean;
+  accessRevision?: string;
+  dispatch?: (run: () => void, bytes?: number) => void;
+  revisionAcks?: boolean;
+  sentSync?: boolean;
+  receivedSync?: boolean;
+  editHandle?: string;
+  acceptedRevision?: number;
+  committedRevision?: number;
   effectiveRole: WorkspaceRole | DocumentRole;
 }
 
 export interface Room {
+  replica?: {
+    update(bytes: Uint8Array, origin: unknown): void;
+    flush(): Promise<void>;
+    leave(conn: ClientConnection): void;
+    awareness(conn: ClientConnection, bytes: Uint8Array): void;
+    writable(): boolean;
+  };
   documentId: string;
   doc: Y.Doc;
   connections: Set<ClientConnection>;
   unbindDocListener?: () => void;
   debounceTimer?: NodeJS.Timeout | null;
   lastActiveUserId?: string;
+  lastWriterId?: string;
   isClosing?: boolean;
+  finalizing?: Promise<void>;
+  finalOperation?: { id: string; seq: number; actor?: string };
+  retryTimer?: NodeJS.Timeout;
+  retryAttempt?: number;
+  failed?: boolean;
   docSeq: number;
   lastPersistedSeq: number;
   inFlightPersistence: Promise<void> | null;
@@ -59,23 +86,8 @@ export function broadcastPersistence(
   seq: number,
   errorMsg?: string
 ): void {
-  const encoder = encoding.createEncoder();
-  encoding.writeVarUint(encoder, MESSAGE_PERSISTENCE);
-  encoding.writeVarUint(encoder, status);
-  encoding.writeVarUint(encoder, seq);
-  if (status === PERSISTENCE_STATUS_ERROR && errorMsg) {
-    encoding.writeVarString(encoder, errorMsg);
-  }
-  const message = encoding.toUint8Array(encoder);
-
   for (const conn of room.connections) {
-    if (conn.ws.readyState === 1 /* WebSocket.OPEN */) {
-      try {
-        conn.ws.send(message, { binary: true });
-      } catch {
-        // Socket write errors handled by close listeners
-      }
-    }
+    sendPersistence(conn, status, seq, errorMsg, recoveryGeneration(room.doc));
   }
 }
 
@@ -83,7 +95,8 @@ export function sendPersistence(
   conn: ClientConnection,
   status: number,
   seq: number,
-  errorMsg?: string
+  errorMsg?: string,
+  generation = 0
 ): void {
   if (conn.ws.readyState === 1 /* WebSocket.OPEN */) {
     const encoder = encoding.createEncoder();
@@ -93,70 +106,107 @@ export function sendPersistence(
     if (status === PERSISTENCE_STATUS_ERROR && errorMsg) {
       encoding.writeVarString(encoder, errorMsg);
     }
-    try {
-      conn.ws.send(encoding.toUint8Array(encoder), { binary: true });
-    } catch {
-      // Socket write errors handled by close listeners
+    if (conn.revisionAcks && status === PERSISTENCE_STATUS_PERSISTED) {
+      encoding.writeVarUint(encoder, conn.committedRevision ?? 0);
+      encoding.writeVarUint(encoder, generation);
     }
+    sendProtected(conn, encoding.toUint8Array(encoder));
   }
 }
 
 const rooms = new Map<string, Room>();
 
-/**
- * Evict a room immediately on fencing supersession or fatal lock loss:
- * 1. Mark the room as closing.
- * 2. Stop/disable further persistence from that room.
- * 3. Close connected clients with WebSocket code 4009 and reason 'Document superseded'.
- * 4. Destroy the Yjs document.
- * 5. Remove the room from the rooms map.
- * Does NOT trigger any further persistence writes.
- */
+const isolated = new Set<Room>();
+const finalizations = new Set<Promise<void>>();
+
+export function persistenceHealth() {
+  const active = [...rooms.values()];
+  return {
+    rooms: active.length,
+    blocked: active.filter(room => room.failed).length,
+    isolated: isolated.size,
+  };
+}
+
+export function admissionBlocked() {
+  const stats = persistenceHealth();
+  return stats.isolated + stats.blocked >= 128 ||
+    process.memoryUsage().heapUsed >= getHeapStatistics().heap_size_limit * 0.85;
+}
+
+function cancelRetry(room: Room) {
+  if (room.retryTimer) clearTimeout(room.retryTimer);
+  room.retryTimer = undefined;
+}
+
+function retry(room: Room) {
+  if (room.retryTimer || rooms.get(room.documentId) !== room) return;
+  room.failed = true;
+  const attempt = room.retryAttempt ?? 0;
+  room.retryAttempt = Math.min(8, attempt + 1);
+  const delay = Math.min(30000, 250 * 2 ** attempt) * (0.75 + Math.random() * 0.25);
+  room.retryTimer = setTimeout(() => {
+    room.retryTimer = undefined;
+    if (rooms.get(room.documentId) !== room) return;
+    const action = room.finalOperation && !room.connections.size
+      ? removeRoomIfEmpty(room.documentId)
+      : queueRoomPersistence(room);
+    void action.catch(() => { /* The failed attempt owns the next retry. */ });
+  }, delay);
+}
+
+// Only advances the revisions actually present when the corresponding bytes were encoded.
+export function captureUpdates(room: Room) {
+  return Array.from(room.connections, conn => [conn, conn.acceptedRevision ?? 0] as const);
+}
+
+export function acknowledge(room: Room, seq: number, updates: ReturnType<typeof captureUpdates>) {
+  // An internal checkpoint must not cancel the last peer's outstanding finalization.
+  if (!room.finalOperation || room.connections.size) {
+    cancelRetry(room);
+    room.failed = false;
+    room.retryAttempt = 0;
+  }
+  room.lastPersistedSeq = seq;
+  for (const [conn, revision] of updates) conn.committedRevision = revision;
+  broadcastPersistence(room, PERSISTENCE_STATUS_PERSISTED, seq);
+}
+
+export function sendCurrentPersistence(room: Room, conn: ClientConnection) {
+  const pending = room.inFlightPersistence || room.isClosing || room.docSeq > Math.max(0, room.lastPersistedSeq);
+  const status = room.failed ? PERSISTENCE_STATUS_ERROR :
+    pending ? PERSISTENCE_STATUS_PERSISTING : PERSISTENCE_STATUS_PERSISTED;
+  sendPersistence(conn, status, room.docSeq, room.failed ? 'Persistence retry pending' : undefined,
+    recoveryGeneration(room.doc));
+}
+
 export function evictRoom(room: Room, reason = 'Document superseded'): void {
-  if (room.isClosing) return;
+  if (rooms.get(room.documentId) !== room) return;
+  rooms.delete(room.documentId);
   room.isClosing = true;
-
-  // 1. Cancel pending debounce timer
-  if (room.debounceTimer) {
-    clearTimeout(room.debounceTimer);
-    room.debounceTimer = null;
-  }
-
-  // 2. Unbind doc listener so updates cannot trigger persistence
-  if (room.unbindDocListener) {
-    room.unbindDocListener();
-    room.unbindDocListener = undefined;
-  }
-
-  // 3. Close all client WebSockets with code 4009
+  cancelRetry(room);
+  if (room.debounceTimer) clearTimeout(room.debounceTimer);
+  room.unbindDocListener?.();
   for (const conn of room.connections) {
-    if (conn.ws.readyState === 1 /* WebSocket.OPEN */) {
-      try {
-        conn.ws.close(4009, reason);
-      } catch {
-        // Safe socket error handling
-      }
-    }
+    try { conn.ws.close(4009, reason); } catch { /* already disconnected */ }
   }
   room.connections.clear();
-
-  // 4. Cancel any queued persistence
-  room.queuedPersistenceSeq = null;
-
-  // 5. Destroy Yjs document
-  try {
+  if (room.docSeq > Math.max(0, room.lastPersistedSeq) || room.finalOperation) {
+    // Never publish an old owner's pending changes against a newer generation.
+    isolated.add(room);
+    console.error('[collab-server] Dirty room isolated after ownership loss', room.documentId);
+  } else {
     room.doc.destroy();
-  } catch {
-    // Safe destruction handling
   }
-
-  // 6. Evict from rooms Map
-  rooms.delete(room.documentId);
 }
 
 export function queueRoomPersistence(room: Room): Promise<void> {
+  if (room.replica) return room.replica.flush();
+  if (room.finalOperation && !room.connections.size && rooms.get(room.documentId) === room) {
+    return removeRoomIfEmpty(room.documentId);
+  }
   if (room.isClosing) {
-    return Promise.resolve();
+    return room.finalizing ?? Promise.resolve();
   }
 
   if (room.debounceTimer) {
@@ -164,6 +214,7 @@ export function queueRoomPersistence(room: Room): Promise<void> {
     room.debounceTimer = null;
   }
 
+  cancelRetry(room);
   const targetSeq = room.docSeq || 0;
 
   // If already persisted up to or past targetSeq, and no in-flight persistence:
@@ -183,8 +234,7 @@ export function queueRoomPersistence(room: Room): Promise<void> {
     });
   }
 
-  const seqToPersist = room.docSeq || 0;
-  const seqToken = room.fencingToken;
+  let seqToPersist = room.docSeq || 0;
   const persistenceGen = room.persistenceGeneration || 0;
   broadcastPersistence(room, PERSISTENCE_STATUS_PERSISTING, seqToPersist);
 
@@ -216,13 +266,14 @@ export function queueRoomPersistence(room: Room): Promise<void> {
         }
 
         // 3. Persist recovery snapshot passing our acquired lockContext
-        await persistRecoverySnapshot(room.documentId, room.doc, lockContext);
+        seqToPersist = room.docSeq;
+        const updates = captureUpdates(room);
+        await persistRecoverySnapshot(room.documentId, room.doc, lockContext, undefined, room.lastWriterId);
 
         lockContext?.assertLockValid();
         await lockContext?.verifyOwnership();
 
-        room.lastPersistedSeq = Math.max(room.lastPersistedSeq, seqToPersist);
-        broadcastPersistence(room, PERSISTENCE_STATUS_PERSISTED, seqToPersist);
+        acknowledge(room, seqToPersist, updates);
       });
     } catch (err: any) {
       console.error(`[collab-server] Snapshot error for ${room.documentId}:`, err);
@@ -251,11 +302,13 @@ export function queueRoomPersistence(room: Room): Promise<void> {
         } else {
           evictRoom(room, 'Document superseded');
         }
+      } else {
+        retry(room);
       }
       throw err;
     } finally {
       room.inFlightPersistence = null;
-      if (room.isClosing || room.isRestoring) {
+      if (room.isClosing || room.isRestoring || room.retryTimer) {
         room.queuedPersistenceSeq = null;
       } else if (room.queuedPersistenceSeq !== null && room.queuedPersistenceSeq !== undefined) {
         const nextSeq = room.queuedPersistenceSeq;
@@ -277,220 +330,238 @@ export async function flushRoomPersistence(room: Room): Promise<void> {
   return queueRoomPersistence(room);
 }
 
-/**
- * Synchronize the document's fencing token in PostgreSQL immediately upon distributed lock acquisition.
- * Guarantees PostgreSQL's fencing generation reflects the newer generation as soon as Redis grants the lease,
- * ensuring any stale lock owner's subsequent database queries/mutations are immediately rejected.
- */
-export async function syncDocumentFencingToken(
-  documentId: string,
-  fencingToken: number
-): Promise<void> {
-  if (!fencingToken || fencingToken <= 0) return;
-  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(documentId);
-  if (!isUuid) return;
-
-  try {
-    await withSystemContext(async (systemDb) => {
-      if (!systemDb || typeof systemDb.updateTable !== 'function') return;
-
-      let query: any = systemDb
-        .updateTable('documents')
-        .set({
-          fencing_token: fencingToken,
-          updated_at: new Date(),
-        });
-
-      if (typeof query?.where === 'function') {
-        query = query.where((eb: any) => {
-          if (typeof eb?.and === 'function') {
-            return eb.and([
-              eb('id', '=', documentId),
-              eb.or([
-                eb('fencing_token', '<', fencingToken),
-                eb('fencing_token', 'is', null),
-              ]),
-            ]);
-          }
-          return eb('id', '=', documentId);
-        });
-      }
-
-      if (typeof query?.execute === 'function') {
-        await query.execute();
-      }
-    });
-  } catch (err: any) {
-    if (err && typeof err === 'object' && err.message && !err.message.includes('updateTable is not a function')) {
-      console.error(`[collab-server] Failed to sync fencing token for document ${documentId}:`, err);
-      throw err;
-    }
-  }
+// Lease acquisition must not change the content timestamp or the committed pointer.
+export async function syncDocumentFencingToken(documentId: string, fencingToken: number): Promise<void> {
+  if (!Number.isSafeInteger(fencingToken) || fencingToken <= 0) throw new Error('Invalid fencing token');
+  await withSystemContext(async db => {
+    const update = await db.updateTable('documents').set({ fencing_token: fencingToken })
+      .where('id', '=', documentId).where('fencing_token', '<', fencingToken).executeTakeFirst();
+    if (update.numUpdatedRows === 0n) throw new StaleFencingTokenError('Stale document lease');
+  });
 }
 
 export async function withDocumentLock<T>(
   documentId: string,
-  fn: (lockContext?: LockContext) => Promise<T>,
-  options?: LockOptions
+  fn: (lockContext: LockContext) => Promise<T>,
+  options?: LockOptions & { authorize?: VersionGuard }
 ): Promise<T> {
+  const floor = Number((await readMetadata(documentId))?.fencing_token ?? 0);
   return await withDistributedLock(
     `document:${documentId}`,
     async (lockContext) => {
+      // Revalidate queued requests before even advancing the database fence.
+      await options?.authorize?.();
       if (lockContext?.fencingToken && lockContext.fencingToken > 0) {
-        await syncDocumentFencingToken(documentId, lockContext.fencingToken);
+        const row = await readMetadata(documentId);
+        const room = rooms.get(documentId);
+        if (row && (Number(row.fencing_token) >= lockContext.fencingToken ||
+            (room?.fencingToken && Number(row.fencing_token) > room.fencingToken))) {
+          if (room && !room.replica) evictRoom(room);
+          throw new StaleFencingTokenError('Stale document lease');
+        }
+        // Convert a verified legacy mutable object before advancing its only provenance marker.
+        if (!room && row && row.recovery_generation == null &&
+            (row.snapshot_key?.endsWith('/latest.yjs') ||
+             (!row.snapshot_key && !Number(row.snapshot_version) && await loadRecoverySnapshotWithMetadata(documentId)))) {
+          const legacy = new Y.Doc();
+          try {
+            await loadRoomSnapshot(documentId, legacy);
+            await publishSnapshot(documentId, legacy, lockContext);
+          } finally {
+            legacy.destroy();
+          }
+        } else {
+          await syncDocumentFencingToken(documentId, lockContext.fencingToken);
+        }
+        await lockContext.verifyOwnership();
+        if (room) room.fencingToken = lockContext.fencingToken;
       }
       return await fn(lockContext);
     },
-    options
+    { ...options, minFencingToken: Math.max(floor, options?.minFencingToken ?? 0) }
   );
 }
 
-export async function getOrCreateRoom(documentId: string): Promise<Room> {
+export async function getOrCreateRoom(documentId: string, joining?: ClientConnection): Promise<Room> {
   return await withDocumentLock(documentId, async (lockContext) => {
-    let room = rooms.get(documentId);
-    if (room) return room;
+    const room = rooms.get(documentId);
+    if (room) {
+      if (joining) addConnectionToRoom(room, joining);
+      return room;
+    }
+    if (admissionBlocked()) throw new Error('Room admission paused');
 
     lockContext?.assertLockValid();
     const doc = new Y.Doc();
-    const connections = new Set<ClientConnection>();
 
     // Hydrate from MinIO recovery snapshot before serving sync requests
-    await loadRoomSnapshot(documentId, doc);
-    lockContext?.assertLockValid();
+    try {
+      await loadRoomSnapshot(documentId, doc);
+      await lockContext.verifyOwnership();
+    } catch (error) {
+      doc.destroy();
+      throw error;
+    }
 
-    const newRoom: Room = {
-      documentId,
-      doc,
-      connections,
-      debounceTimer: null,
-      docSeq: 0,
-      lastPersistedSeq: -1,
-      inFlightPersistence: null,
-      queuedPersistenceSeq: null,
-      fencingToken: lockContext?.fencingToken,
-    };
-
-    const onDocUpdate = (update: Uint8Array, origin: unknown) => {
-      newRoom.docSeq = (newRoom.docSeq || 0) + 1;
-
-      const encoder = encoding.createEncoder();
-      encoding.writeVarUint(encoder, MESSAGE_YJS_SYNC);
-      syncProtocol.writeUpdate(encoder, update);
-      const message = encoding.toUint8Array(encoder);
-
-      for (const conn of connections) {
-        if (conn !== origin && conn.ws.readyState === 1 /* WebSocket.OPEN */) {
-          try {
-            conn.ws.send(message, { binary: true });
-          } catch {
-            // Socket write errors handled by close listeners
-          }
-        }
-      }
-
-      // Schedule debounced recovery snapshot
-      if (newRoom.debounceTimer) {
-        clearTimeout(newRoom.debounceTimer);
-      }
-      const env = getEnv();
-      const debounceMs = env.SNAPSHOT_DEBOUNCE_MS || 2000;
-      newRoom.debounceTimer = setTimeout(() => {
-        newRoom.debounceTimer = null;
-        queueRoomPersistence(newRoom).catch(() => {
-          // Error already broadcast and logged
-        });
-      }, debounceMs);
-    };
-
-    doc.on('update', onDocUpdate);
-
-    newRoom.unbindDocListener = () => {
-      doc.off('update', onDocUpdate);
-    };
-
-    lockContext?.assertLockValid();
-    rooms.set(documentId, newRoom);
-    return newRoom;
+    lockContext.assertLockValid();
+    return installRoom(documentId, doc, lockContext.fencingToken, joining);
   });
 }
 
+export function installRoom(documentId: string, doc: Y.Doc, fencingToken?: number, joining?: ClientConnection) {
+  const connections = new Set<ClientConnection>();
+  const newRoom: Room = {
+    documentId,
+    doc,
+    connections,
+    debounceTimer: null,
+    docSeq: 0,
+    lastPersistedSeq: recoveryGeneration(doc) ? 0 : -1,
+    inFlightPersistence: null,
+    queuedPersistenceSeq: null,
+    fencingToken,
+  };
+
+  const onDocUpdate = (update: Uint8Array, origin: unknown) => {
+    if (connections.has(origin as ClientConnection)) newRoom.lastWriterId = (origin as ClientConnection).userId;
+    newRoom.docSeq = (newRoom.docSeq || 0) + 1;
+
+    const encoder = encoding.createEncoder();
+    encoding.writeVarUint(encoder, MESSAGE_YJS_SYNC);
+    syncProtocol.writeUpdate(encoder, update);
+    const message = encoding.toUint8Array(encoder);
+
+    for (const conn of connections) {
+      if (conn !== origin && conn.ws.readyState === 1 /* WebSocket.OPEN */) {
+        sendProtected(conn, message);
+      }
+    }
+
+    if (newRoom.replica) return newRoom.replica.update(update, origin);
+    // Schedule debounced recovery snapshot
+    if (newRoom.retryTimer) return;
+    if (newRoom.debounceTimer) {
+      clearTimeout(newRoom.debounceTimer);
+    }
+    const env = getEnv();
+    const debounceMs = env.SNAPSHOT_DEBOUNCE_MS || 2000;
+    newRoom.debounceTimer = setTimeout(() => {
+      newRoom.debounceTimer = null;
+      queueRoomPersistence(newRoom).catch(() => {
+        // Error already broadcast and logged
+      });
+    }, debounceMs);
+  };
+
+  doc.on('update', onDocUpdate);
+
+  newRoom.unbindDocListener = () => {
+    doc.off('update', onDocUpdate);
+  };
+
+  rooms.set(documentId, newRoom);
+  if (joining) addConnectionToRoom(newRoom, joining);
+  return newRoom;
+}
+
 export function addConnectionToRoom(room: Room, conn: ClientConnection): void {
+  if (room.finalOperation && !room.connections.size) {
+    cancelRetry(room);
+    if (room.docSeq > room.lastPersistedSeq) {
+      // Keep the same operation identity for an unchanged session that closes again.
+      retry(room);
+    } else {
+      room.failed = false;
+    }
+  }
   room.connections.add(conn);
-  room.lastActiveUserId = conn.userId;
+  if (conn.canEdit) room.lastActiveUserId = conn.userId;
 }
 
 export function removeConnectionFromRoom(room: Room, conn: ClientConnection): void {
   room.connections.delete(conn);
+  room.replica?.leave(conn);
 }
 
-export async function removeRoomIfEmpty(documentId: string, lastUserId?: string): Promise<void> {
-  // Await any in-flight persistence before acquiring document lock to prevent distributed deadlocks
-  const preRoom = rooms.get(documentId);
-  if (preRoom?.inFlightPersistence) {
-    try {
-      await preRoom.inFlightPersistence;
-    } catch {
-      // Ignored during shutdown
-    }
-  }
-
-  return await withDocumentLock(documentId, async (lockContext) => {
-    const room = rooms.get(documentId);
-    if (!room || room.connections.size > 0 || room.isClosing) return;
-
-    lockContext?.assertLockValid();
-    room.isClosing = true;
-
-    if (room.debounceTimer) {
-      clearTimeout(room.debounceTimer);
-      room.debounceTimer = null;
-    }
-
-    lockContext?.assertLockValid();
-
-    try {
-      // 1. Persist final recovery snapshot
-      await persistRecoverySnapshot(documentId, room.doc, lockContext);
-      lockContext?.assertLockValid();
-      // 2. Persist session-end version checkpoint
-      await createVersionCheckpointOnSessionEnd(
-        documentId,
-        room.doc,
-        lastUserId || room.lastActiveUserId,
-        lockContext
-      );
-    } catch (err) {
-      console.error(`[collab-server] Error during room shutdown persistence for ${documentId}:`, err);
-      if (room.connections.size === 0) {
-        if (room.unbindDocListener) {
-          room.unbindDocListener();
-          room.unbindDocListener = undefined;
-        }
-        try {
-          room.doc.destroy();
-        } catch {}
-        rooms.delete(documentId);
-      } else {
-        room.isClosing = false;
-      }
-      throw err;
-    }
-
-    lockContext?.assertLockValid();
-
-    if (room.connections.size === 0) {
-      if (room.unbindDocListener) {
-        room.unbindDocListener();
-        room.unbindDocListener = undefined;
-      }
-      try {
-        room.doc.destroy();
-      } catch {}
-      rooms.delete(documentId);
-    } else {
-      room.isClosing = false;
-    }
+export function removeRoomIfEmpty(documentId: string, lastUserId?: string): Promise<void> {
+  const room = rooms.get(documentId);
+  if (!room || room.replica || room.connections.size) return Promise.resolve();
+  if (room.finalizing) return room.finalizing;
+  if (lastUserId) room.lastActiveUserId = lastUserId;
+  cancelRetry(room);
+  const attempt = finalizeRoom(room).finally(() => {
+    finalizations.delete(attempt);
+    room.finalizing = undefined;
   });
+  finalizations.add(attempt);
+  room.finalizing = attempt;
+  return attempt;
+}
+
+async function finalizeRoom(room: Room) {
+  const id = room.documentId;
+  await room.inFlightPersistence?.catch(() => undefined);
+  if (rooms.get(id) !== room || room.connections.size) return;
+  try {
+    await withDocumentLock(id, async lock => {
+      if (rooms.get(id) !== room || room.connections.size) return;
+      room.isClosing = true;
+      cancelRetry(room);
+      if (room.debounceTimer) clearTimeout(room.debounceTimer);
+      room.debounceTimer = null;
+      const seq = room.docSeq;
+      // A hydrated but untouched room has no session changes. In particular,
+      // a read-only visit to an archived document cannot create history.
+      if (seq === 0) {
+        rooms.delete(id);
+        room.unbindDocListener?.();
+        room.doc.destroy();
+        return;
+      }
+      if (room.finalOperation?.seq !== seq) {
+        room.finalOperation = { id: randomUUID(), seq, actor: room.lastWriterId ?? room.lastActiveUserId };
+      }
+      const operation = room.finalOperation;
+      // W1 publishes the recovery object and history in this single transaction.
+      await createVersionCheckpointOnSessionEnd(id, room.doc, operation.actor, lock, operation.id);
+      await lock.verifyOwnership();
+      if (room.docSeq !== seq) throw new Error('Room changed during finalization');
+      room.lastPersistedSeq = seq;
+      room.failed = false;
+      if (!room.connections.size && rooms.get(id) === room) {
+        rooms.delete(id);
+        room.unbindDocListener?.();
+        room.doc.destroy();
+      }
+    });
+  } catch (error) {
+    if (error instanceof StaleFencingTokenError || error instanceof LockLostError) {
+      evictRoom(room);
+    } else if (rooms.get(id) === room) {
+      // Even a lease acquisition failure needs a final retry, not a background-only save.
+      room.finalOperation ??= { id: randomUUID(), seq: room.docSeq, actor: room.lastWriterId ?? room.lastActiveUserId };
+      retry(room);
+      console.error('[collab-server] Final persistence blocked, retry scheduled', id);
+    }
+    throw error;
+  } finally {
+    if (rooms.get(id) === room) room.isClosing = false;
+  }
+}
+
+export async function drainRooms() {
+  while (rooms.size || isolated.size || finalizations.size) {
+    const attempts = [...rooms.values()].map(room => {
+      for (const conn of room.connections) {
+        conn.ws.close(1001, 'Server draining');
+      }
+      room.connections.clear();
+      if (room.finalizing) return room.finalizing;
+      if (!room.retryTimer || !room.finalOperation) return removeRoomIfEmpty(room.documentId);
+    });
+    await Promise.allSettled([...attempts, ...finalizations]);
+    if (rooms.size || isolated.size) await new Promise(resolve => setTimeout(resolve, 100));
+  }
 }
 
 export function getRoom(documentId: string): Room | undefined {
@@ -502,7 +573,8 @@ export function getRoomCount(): number {
 }
 
 export function clearAllRooms(): void {
-  for (const room of rooms.values()) {
+  for (const room of [...rooms.values(), ...isolated]) {
+    cancelRetry(room);
     if (room.debounceTimer) {
       clearTimeout(room.debounceTimer);
     }
@@ -514,6 +586,7 @@ export function clearAllRooms(): void {
     room.doc.destroy();
   }
   rooms.clear();
+  isolated.clear();
 }
 
 function cloneXmlNode(node: any): Y.XmlElement | Y.XmlText {
@@ -679,6 +752,9 @@ export function applyHistoricalDocToRoomDoc(targetDoc: Y.Doc, sourceDoc: Y.Doc):
 }
 
 export interface RestoreDocumentOptions extends LockOptions {
+  workspaceId?: string;
+  authorize?: VersionGuard;
+  operationId?: string;
   /**
    * Optional controlled test hook invoked after loading historical snapshot and prior to
    * entering the protected mutation boundary (PostgreSQL / MinIO / active room state).
@@ -716,9 +792,14 @@ export async function restoreDocument(
 
   return await withDocumentLock(documentId, async (lockContext) => {
     lockContext?.assertLockValid();
-    const fencingToken = lockContext?.fencingToken ?? 0;
 
     // 1. Fetch historical version row from database
+    const history = {
+      trigger: 'restore' as const, actor: userId, restoredFrom: versionNumber,
+      operationId: options?.operationId, workspaceId: options?.workspaceId, authorize: options?.authorize,
+    };
+    const replay = await priorOperation(documentId, history);
+    if (replay) return replay;
     const versionRow = await withSystemContext(async (systemDb) => {
       lockContext?.assertLockValid();
       return systemDb
@@ -735,628 +816,95 @@ export async function restoreDocument(
       throw new Error('Version not found');
     }
 
-    // 2. Load historical snapshot bytes
-    const snapshotBytes = await loadVersionSnapshot(documentId, versionNumber);
-    lockContext?.assertLockValid();
-
-    const histDoc = new Y.Doc();
-
-    if (snapshotBytes && snapshotBytes.length > 0) {
-      try {
-        Y.applyUpdate(histDoc, snapshotBytes);
-      } catch (err) {
-        console.error(`[collab-server] Corrupt version snapshot for doc ${documentId} v${versionNumber}:`, err);
-        throw new Error('Historical version snapshot is corrupt or invalid');
-      }
-    } else if (versionRow.content_text && versionRow.content_text.trim().length > 0) {
-      // Fallback for legacy checkpoints created before full snapshot storage with non-empty text
-      const frag = histDoc.getXmlFragment('default');
-      const p = new Y.XmlElement('p');
-      const t = new Y.XmlText();
-      t.insert(0, versionRow.content_text);
-      p.insert(0, [t]);
-      frag.insert(0, [p]);
-    } else if (versionRow.snapshot_key) {
-      // If a snapshot_key was registered for this version, but loadVersionSnapshot returned null/empty,
-      // the snapshot is missing/lost! Fail closed: DO NOT restore an empty document!
-      throw new Error(`Historical version snapshot is missing or unavailable for version ${versionNumber}`);
-    } else if (versionRow.content_text === '' || versionRow.content_text === null) {
-      // Only permit empty document if explicitly recorded as an empty version with no snapshot_key
-      const frag = histDoc.getXmlFragment('default');
-      const p = new Y.XmlElement('p');
-      frag.insert(0, [p]);
-    } else {
-      throw new Error(`Historical version ${versionNumber} has no restorable content or snapshot`);
-    }
-
-    const restoredBytes = Y.encodeStateAsUpdate(histDoc);
-    const restoredTitle = versionRow.title || 'Untitled';
-    const contentText = extractSearchableText(histDoc);
-
-    // Controlled test hook: invoked right before the protected mutation boundary
-    if (options?.beforeMutationHook) {
-      await options.beforeMutationHook(lockContext);
-    }
-
+    const bytes = versionRow.snapshot_key
+      ? await loadVersionSnapshot(documentId, versionNumber, versionRow.snapshot_key)
+      : null;
+    const historical = new Y.Doc();
+    const candidate = new Y.Doc();
     const room = rooms.get(documentId);
-
-    if (room) {
-      // CASE 1: ACTIVE ROOM RESTORE
-      room.isRestoring = true;
-      room.persistenceGeneration = (room.persistenceGeneration || 0) + 1;
-
-      // 1. Cancel pending debounced persistence
-      if (room.debounceTimer) {
-        clearTimeout(room.debounceTimer);
-        room.debounceTimer = null;
+    let committed = false;
+    try {
+      if (bytes?.length) {
+        try {
+          Y.applyUpdate(historical, bytes);
+        } catch {
+          throw new Error('Historical version snapshot is corrupt or invalid');
+        }
+      } else if (versionRow.snapshot_key) {
+        throw new Error(`Historical version snapshot is missing or unavailable for version ${versionNumber}`);
+      } else {
+        importPlaintext(historical, versionRow.content_text ?? '');
       }
-      room.queuedPersistenceSeq = null;
-
-      try {
-        lockContext?.assertLockValid();
-
-        // Check fencing token against in-memory room
-        if (fencingToken > 0 && room.fencingToken !== undefined && room.fencingToken > fencingToken) {
-          throw new StaleFencingTokenError(
-            `Stale active room restore for ${documentId}: token ${fencingToken} < room token ${room.fencingToken}`
-          );
-        }
-
-        // Verify lock ownership before committing checkpoint to DB
-        await lockContext?.verifyOwnership();
-        lockContext?.assertLockValid();
-
-        // Step A: Save immutable version snapshot FIRST (fail closed if storage fails)
-        // This is safe because version snapshots are immutable and only referenced if DB commits.
-        const maxResPre = await withSystemContext(async (systemDb) => {
-          return await systemDb
-            .selectFrom('document_versions')
-            .where('document_id', '=', documentId)
-            .select(sql<string | number>`COALESCE(MAX(version_number), 0)`.as('max_ver'))
-            .executeTakeFirst();
-        });
-        const allocatedVersion = Number(maxResPre?.max_ver || 0) + 1;
-
-        const versionKey = await saveVersionSnapshot(documentId, allocatedVersion, restoredBytes);
-        lockContext?.assertLockValid();
-
-        // Step B: PostgreSQL transaction validates fencing token under row lock,
-        // updates document to point to versionKey, inserts document_versions, and inserts audit_event.
-        // NOTE: MinIO recovery snapshot (latest.yjs) is NOT written yet!
-        // This guarantees that if this DB transaction fails/aborts, MinIO latest.yjs is UNTOUCHED!
-        const dbResult = await withSystemContext(async (systemDb) => {
-          lockContext?.assertLockValid();
-
-          // 1. Validate DB fencing token under row lock
-          let docQuery = systemDb
-            .selectFrom('documents')
-            .where('id', '=', documentId)
-            .select(['workspace_id', 'fencing_token']);
-          if (typeof (docQuery as any).forUpdate === 'function') {
-            docQuery = (docQuery as any).forUpdate();
-          }
-          const docRow = await docQuery.executeTakeFirstOrThrow();
-
-          if (fencingToken > 0 && Number(docRow.fencing_token || 0) > fencingToken) {
-            throw new StaleFencingTokenError(
-              `Stale active room restore commit for ${documentId}: token ${fencingToken} < DB token ${docRow.fencing_token}`
-            );
-          }
-
-          // Blocker 2: Verify version number allocation has not diverged under concurrent checkpoints
-          const maxRes = await systemDb
-            .selectFrom('document_versions')
-            .where('document_id', '=', documentId)
-            .select(sql<string | number>`COALESCE(MAX(version_number), 0)`.as('max_ver'))
-            .executeTakeFirst();
-
-          lockContext?.assertLockValid();
-          const currentMaxVersion = Number(maxRes?.max_ver || 0);
-          if (currentMaxVersion + 1 !== allocatedVersion) {
-            throw new Error(
-              `Version divergence detected for document ${documentId}: allocated version ${allocatedVersion} but DB max version is ${currentMaxVersion}`
-            );
-          }
-          const commitVersion = allocatedVersion;
-
-          const updatedDoc = await systemDb
-            .updateTable('documents')
-            .set({
-              title: restoredTitle,
-              content_text: contentText,
-              snapshot_key: versionKey,
-              snapshot_version: commitVersion,
-              ...(fencingToken > 0 ? { fencing_token: fencingToken } : {}),
-              updated_at: new Date(),
-            })
-            .where('id', '=', documentId)
-            .where((eb) => {
-              if (fencingToken > 0) {
-                return eb.or([
-                  eb('fencing_token', '<=', fencingToken),
-                  eb('fencing_token', 'is', null),
-                ]);
-              }
-              return eb.val(true);
-            })
-            .returningAll()
-            .executeTakeFirst();
-
-          if (!updatedDoc) {
-            throw new StaleFencingTokenError(
-              `Stale active room restore commit for ${documentId}: fencing token ${fencingToken} superseded in DB`
-            );
-          }
-
-          const newVersion = await systemDb
-            .insertInto('document_versions')
-            .values({
-              document_id: documentId,
-              version_number: commitVersion,
-              snapshot_key: versionKey,
-              title: restoredTitle,
-              content_text: contentText,
-              created_by: userId,
-              trigger: 'restore',
-              ...(fencingToken > 0 ? { fencing_token: fencingToken } : {}),
-            })
-            .returningAll()
-            .executeTakeFirstOrThrow();
-
-          await systemDb
-            .insertInto('audit_events')
-            .values({
-              workspace_id: updatedDoc.workspace_id,
-              actor_id: userId,
-              action: 'document.version.restored',
-              resource_type: 'document',
-              resource_id: documentId,
-              metadata: JSON.stringify({
-                restoredVersionNumber: versionNumber,
-                newVersionNumber: commitVersion,
-              }),
-              ip_address: null,
-              user_agent: null,
-            })
-            .execute();
-
-          lockContext?.assertLockValid();
-
-          return {
-            document: updatedDoc,
-            newVersion,
-          };
-        });
-
-        // Step C: ONLY AFTER PostgreSQL commits: update MinIO recovery snapshot (latest.yjs)
-        // Blocker 1: Fenced post-commit update with lock verification (fail-closed on DB / MinIO errors)
-        lockContext?.assertLockValid();
-        await lockContext?.verifyOwnership();
-
-        const recoveryKey = await saveRecoverySnapshot(documentId, restoredBytes, fencingToken);
-        if (recoveryKey) {
-          await withSystemContext(async (systemDb) => {
-            const res = await systemDb
-              .updateTable('documents')
-              .set({ snapshot_key: recoveryKey })
-              .where('id', '=', documentId)
-              .where((eb) => {
-                if (fencingToken > 0) {
-                  return eb.and([
-                    eb.or([
-                      eb('fencing_token', '<=', fencingToken),
-                      eb('fencing_token', 'is', null),
-                    ]),
-                    eb('snapshot_version', '<=', allocatedVersion),
-                  ]);
-                }
-                return eb('snapshot_version', '<=', allocatedVersion);
-              })
-              .executeTakeFirst();
-
-            const numUpdated = Number(res?.numUpdatedRows || 0);
-            if (numUpdated === 0) {
-              console.warn(
-                `[collab-server] Recovery snapshot pointer update skipped for ${documentId}: superseded in DB (token ${fencingToken}, ver ${allocatedVersion})`
-              );
-            }
-          });
-        }
-
-        // Step D: Update in-memory room state and broadcast to clients
-        room.fencingToken = fencingToken;
-        room.doc.transact(() => {
-          applyHistoricalDocToRoomDoc(room.doc, histDoc);
-        });
-
-        room.lastPersistedSeq = room.docSeq || 0;
-        broadcastPersistence(room, PERSISTENCE_STATUS_PERSISTED, room.lastPersistedSeq);
-
-        lockContext?.assertLockValid();
-        await lockContext?.verifyOwnership();
-
-        return dbResult;
-      } catch (err: any) {
-        if (
-          err instanceof StaleFencingTokenError ||
-          err?.name === 'StaleFencingTokenError' ||
-          err?.name === 'LockLostError'
-        ) {
-          evictRoom(room, 'Document superseded');
-        }
-        throw err;
-      } finally {
-        room.isRestoring = false;
+      await options?.beforeMutationHook?.(lockContext);
+      await options?.authorize?.();
+      lockContext.assertLockValid();
+      const capturedSeq = room?.docSeq;
+      if (room && !room.replica) {
+        room.isRestoring = true;
+        room.persistenceGeneration = (room.persistenceGeneration ?? 0) + 1;
+        // Build the exact live CRDT transaction off-room. Apply the same structs only after commit.
+        Y.applyUpdate(candidate, Y.encodeStateAsUpdate(room.doc));
+        candidate.transact(() => applyHistoricalDocToRoomDoc(candidate, historical));
       }
-    } else {
-      // CASE 2: ROOM-LESS RESTORE (under the exact same document lock)
-      lockContext?.assertLockValid();
-
-      // Step A: Save immutable version snapshot FIRST
-      const maxResPre = await withSystemContext(async (systemDb) => {
-        return await systemDb
-          .selectFrom('document_versions')
-          .where('document_id', '=', documentId)
-          .select(sql<string | number>`COALESCE(MAX(version_number), 0)`.as('max_ver'))
-          .executeTakeFirst();
-      });
-      const allocatedVersion = Number(maxResPre?.max_ver || 0) + 1;
-
-      const versionKey = await saveVersionSnapshot(documentId, allocatedVersion, restoredBytes);
-      lockContext?.assertLockValid();
-
-      await lockContext?.verifyOwnership();
-      lockContext?.assertLockValid();
-
-      // Step B: PostgreSQL commit FIRST
-      const dbResult = await withSystemContext(async (systemDb) => {
-        lockContext?.assertLockValid();
-
-        let docQuery = systemDb
-          .selectFrom('documents')
-          .where('id', '=', documentId)
-          .select(['workspace_id', 'fencing_token']);
-        if (typeof (docQuery as any).forUpdate === 'function') {
-          docQuery = (docQuery as any).forUpdate();
+      const restored = room && !room.replica ? candidate : historical;
+      const result = await publishSnapshot(documentId, restored, lockContext, {
+        ...history, title: versionRow.title || 'Untitled',
+      }, lockContext.fencingToken, room?.doc ?? restored);
+      committed = true;
+      await lockContext.verifyOwnership();
+      if (room && !room.replica) {
+        const changedDuringRestore = room.docSeq !== capturedSeq;
+        Y.applyUpdate(room.doc, Y.encodeStateAsUpdate(candidate));
+        // A concurrent local update is absent from the staged bytes. Leave the
+        // normal debounce active until the combined state has its own commit.
+        if (!changedDuringRestore) {
+          if (room.debounceTimer) clearTimeout(room.debounceTimer);
+          room.debounceTimer = null;
+          room.queuedPersistenceSeq = null;
+          acknowledge(room, room.docSeq, []);
         }
-        const docRow = await docQuery.executeTakeFirstOrThrow();
-
-        if (fencingToken > 0 && Number(docRow.fencing_token || 0) > fencingToken) {
-          throw new StaleFencingTokenError(
-            `Stale room-less restore commit for ${documentId}: token ${fencingToken} < DB token ${docRow.fencing_token}`
-          );
-        }
-
-        // Blocker 2: Verify version number allocation has not diverged under concurrent checkpoints
-        const maxRes = await systemDb
-          .selectFrom('document_versions')
-          .where('document_id', '=', documentId)
-          .select(sql<string | number>`COALESCE(MAX(version_number), 0)`.as('max_ver'))
-          .executeTakeFirst();
-
-        lockContext?.assertLockValid();
-        const currentMaxVersion = Number(maxRes?.max_ver || 0);
-        if (currentMaxVersion + 1 !== allocatedVersion) {
-          throw new Error(
-            `Version divergence detected for document ${documentId}: allocated version ${allocatedVersion} but DB max version is ${currentMaxVersion}`
-          );
-        }
-        const commitVersion = allocatedVersion;
-
-        const updatedDoc = await systemDb
-          .updateTable('documents')
-          .set({
-            title: restoredTitle,
-            content_text: contentText,
-            snapshot_key: versionKey,
-            snapshot_version: commitVersion,
-            ...(fencingToken > 0 ? { fencing_token: fencingToken } : {}),
-            updated_at: new Date(),
-          })
-          .where('id', '=', documentId)
-          .where((eb) => {
-            if (fencingToken > 0) {
-              return eb.or([
-                eb('fencing_token', '<=', fencingToken),
-                eb('fencing_token', 'is', null),
-              ]);
-            }
-            return eb.val(true);
-          })
-          .returningAll()
-          .executeTakeFirst();
-
-        if (!updatedDoc) {
-          throw new StaleFencingTokenError(
-            `Stale room-less restore commit for ${documentId}: fencing token ${fencingToken} superseded in DB`
-          );
-        }
-
-        const newVersion = await systemDb
-          .insertInto('document_versions')
-          .values({
-            document_id: documentId,
-            version_number: commitVersion,
-            snapshot_key: versionKey,
-            title: restoredTitle,
-            content_text: contentText,
-            created_by: userId,
-            trigger: 'restore',
-            ...(fencingToken > 0 ? { fencing_token: fencingToken } : {}),
-          })
-          .returningAll()
-          .executeTakeFirstOrThrow();
-
-        await systemDb
-          .insertInto('audit_events')
-          .values({
-            workspace_id: updatedDoc.workspace_id,
-            actor_id: userId,
-            action: 'document.version.restored',
-            resource_type: 'document',
-            resource_id: documentId,
-            metadata: JSON.stringify({
-              restoredVersionNumber: versionNumber,
-              newVersionNumber: commitVersion,
-            }),
-            ip_address: null,
-            user_agent: null,
-          })
-          .execute();
-
-        lockContext?.assertLockValid();
-
-        return {
-          document: updatedDoc,
-          newVersion,
-        };
-      });
-
-      // Step C: ONLY AFTER PostgreSQL commits: update MinIO recovery snapshot (latest.yjs)
-      // Blocker 1: Fenced post-commit update with lock verification (fail-closed on DB / MinIO errors)
-      lockContext?.assertLockValid();
-      await lockContext?.verifyOwnership();
-
-      const recoveryKey = await saveRecoverySnapshot(documentId, restoredBytes, fencingToken);
-      if (recoveryKey) {
-        await withSystemContext(async (systemDb) => {
-          const res = await systemDb
-            .updateTable('documents')
-            .set({ snapshot_key: recoveryKey })
-            .where('id', '=', documentId)
-            .where((eb) => {
-              if (fencingToken > 0) {
-                return eb.and([
-                  eb.or([
-                    eb('fencing_token', '<=', fencingToken),
-                    eb('fencing_token', 'is', null),
-                  ]),
-                  eb('snapshot_version', '<=', allocatedVersion),
-                ]);
-              }
-              return eb('snapshot_version', '<=', allocatedVersion);
-            })
-            .executeTakeFirst();
-
-          const numUpdated = Number(res?.numUpdatedRows || 0);
-          if (numUpdated === 0) {
-            console.warn(
-              `[collab-server] Recovery snapshot pointer update skipped for ${documentId}: superseded in DB (token ${fencingToken}, ver ${allocatedVersion})`
-            );
-          }
-        });
       }
-
-      lockContext?.assertLockValid();
-      await lockContext?.verifyOwnership();
-
-      return dbResult;
+      return result;
+    } catch (err) {
+      if (room && !room.replica && (committed || err instanceof StaleFencingTokenError || err instanceof LockLostError)) {
+        evictRoom(room, 'Document superseded');
+      }
+      throw err;
+    } finally {
+      if (room) room.isRestoring = false;
+      historical.destroy();
+      candidate.destroy();
     }
   }, options);
 }
 
 export const restoreActiveRoom = restoreDocument;
 
-/**
- * Create a document version checkpoint unified under withDocumentLock.
- * Option A:
- * - If room is active in memory: reads room.doc directly (authoritative in-memory state),
- *   saves recovery snapshot to MinIO, updates room.lastPersistedSeq, and writes the version checkpoint.
- * - If room is not active: reads recovery snapshot or document content_text and writes the version checkpoint.
- * - Entire flow is serialized under withDocumentLock(`document:${documentId}`), eliminating race conditions
- *   between background flushes and version number allocation.
- */
 export async function createDocumentCheckpoint(
   documentId: string,
   workspaceId: string,
   userId: string,
   trigger: VersionTrigger = 'manual',
-  options?: LockOptions
+  options?: LockOptions & { operationId?: string; authorize?: VersionGuard }
 ) {
-  // Await any in-flight persistence before acquiring document lock to prevent distributed deadlocks
-  const preRoom = rooms.get(documentId);
-  if (preRoom?.inFlightPersistence) {
+  await rooms.get(documentId)?.inFlightPersistence?.catch(() => undefined);
+  return withDocumentLock(documentId, async lock => {
+    const history = { trigger, actor: userId, workspaceId, operationId: options?.operationId, authorize: options?.authorize };
+    const replay = await priorOperation(documentId, history);
+    if (replay) return replay.newVersion;
+    const room = rooms.get(documentId);
+    const doc = room?.doc ?? new Y.Doc();
     try {
-      await preRoom.inFlightPersistence;
-    } catch {
-      // Ignored; checkpoint will capture authoritative state
-    }
-  }
-
-  return await withDocumentLock(
-    documentId,
-    async (lockContext) => {
-      lockContext?.assertLockValid();
-      await lockContext?.verifyOwnership();
-      const fencingToken = lockContext?.fencingToken ?? 0;
-
-      const room = rooms.get(documentId);
-      let snapshotBytes: Uint8Array | null = null;
-      let title: string | null = null;
-      let contentText: string | null = null;
-      let recoveryKey: string | null = null;
-
+      if (!room) await loadRoomSnapshot(documentId, doc, trigger === 'manual');
+      const seq = room?.docSeq ?? 0;
+      const updates = room ? captureUpdates(room) : [];
+      const result = await publishSnapshot(documentId, doc, lock, history);
       if (room) {
-        // 1. Active room: read authoritative doc
-        snapshotBytes = Y.encodeStateAsUpdate(room.doc);
-        contentText = extractSearchableText(room.doc);
-
-        // Persist recovery snapshot
-        recoveryKey = await saveRecoverySnapshot(documentId, snapshotBytes, fencingToken);
-        room.lastPersistedSeq = room.docSeq;
-        broadcastPersistence(room, PERSISTENCE_STATUS_PERSISTED, room.lastPersistedSeq);
-      } else {
-        // 2. Room-less: read durable recovery snapshot
-        snapshotBytes = await loadRecoverySnapshot(documentId);
+        acknowledge(room, seq, updates);
       }
-
-      lockContext?.assertLockValid();
-      await lockContext?.verifyOwnership();
-
-      const result = await withSystemContext(async (systemDb) => {
-        const trx = systemDb;
-        lockContext?.assertLockValid();
-
-        let docQuery = trx
-          .selectFrom('documents')
-          .where('id', '=', documentId)
-          .where('workspace_id', '=', workspaceId)
-          .select(['id', 'title', 'content_text', 'is_archived', 'snapshot_key', 'snapshot_version', 'fencing_token']);
-
-        if (typeof (docQuery as any).forUpdate === 'function') {
-          docQuery = (docQuery as any).forUpdate();
-        }
-        const doc = await docQuery.executeTakeFirst();
-
-        if (!doc) {
-          throw new Error('Document not found');
-        }
-        if (doc.is_archived) {
-          throw new Error('Cannot create version checkpoint for an archived document');
-        }
-
-        if (fencingToken > 0 && Number(doc.fencing_token || 0) > fencingToken) {
-          throw new StaleFencingTokenError(
-            `Stale checkpoint for ${documentId}: lock token ${fencingToken} < DB token ${doc.fencing_token}`
-          );
-        }
-
-        title = doc.title;
-        if (!contentText) {
-          contentText = doc.content_text;
-        }
-
-        if (!snapshotBytes || snapshotBytes.length === 0) {
-          const tempDoc = new Y.Doc();
-          if (doc.content_text) {
-            const frag = tempDoc.getXmlFragment('default');
-            const p = new Y.XmlElement('p');
-            p.insert(0, [new Y.XmlText(doc.content_text)]);
-            frag.insert(0, [p]);
-          }
-          snapshotBytes = Y.encodeStateAsUpdate(tempDoc);
-        }
-
-        const maxRes = await trx
-          .selectFrom('document_versions')
-          .where('document_id', '=', documentId)
-          .select(sql<string | number>`COALESCE(MAX(version_number), 0)`.as('max_ver'))
-          .executeTakeFirst();
-
-        const currentMaxVersion = Number(maxRes?.max_ver || 0);
-        const nextVersion = currentMaxVersion + 1;
-
-        lockContext?.assertLockValid();
-        await lockContext?.verifyOwnership();
-
-        let versionKey: string | null = null;
-        if (snapshotBytes && snapshotBytes.length > 0) {
-          versionKey = await saveVersionSnapshot(documentId, nextVersion, snapshotBytes);
-        }
-
-        lockContext?.assertLockValid();
-        await lockContext?.verifyOwnership();
-
-        const versionRow = await trx
-          .insertInto('document_versions')
-          .values({
-            document_id: documentId,
-            version_number: nextVersion,
-            snapshot_key: versionKey,
-            title: title || doc.title,
-            content_text: contentText,
-            created_by: userId,
-            trigger: trigger,
-            ...(fencingToken > 0 ? { fencing_token: fencingToken } : {}),
-          })
-          .returningAll()
-          .executeTakeFirstOrThrow();
-
-        const updatedDoc = await trx
-          .updateTable('documents')
-          .set({
-            snapshot_version: nextVersion,
-            content_text: contentText,
-            ...(recoveryKey ? { snapshot_key: recoveryKey } : {}),
-            ...(fencingToken > 0 ? { fencing_token: fencingToken } : {}),
-            updated_at: new Date(),
-          })
-          .where('id', '=', documentId)
-          .where('workspace_id', '=', workspaceId)
-          .where((eb) => {
-            if (fencingToken > 0) {
-              return eb.or([
-                eb('fencing_token', '<=', fencingToken),
-                eb('fencing_token', 'is', null),
-              ]);
-            }
-            return eb.val(true);
-          })
-          .returning(['id'])
-          .executeTakeFirst();
-
-        if (!updatedDoc) {
-          throw new StaleFencingTokenError(
-            `Stale checkpoint commit for ${documentId}: fencing token ${fencingToken} superseded in DB`
-          );
-        }
-
-        await trx
-          .insertInto('audit_events')
-          .values({
-            workspace_id: workspaceId,
-            actor_id: userId,
-            action: 'document.version.created',
-            resource_type: 'document',
-            resource_id: documentId,
-            metadata: JSON.stringify({
-              version_number: nextVersion,
-              trigger,
-            }),
-            ip_address: null,
-            user_agent: null,
-          })
-          .execute();
-
-        lockContext?.assertLockValid();
-
-        return versionRow;
-      });
-
-      try {
-        const boss = getPgBoss();
-        await boss.send(QUEUE_INDEX_DOCUMENT, {
-          documentId,
-          version: result.version_number,
-          workspaceId,
-        });
-      } catch {
-        // Job queue send errors handled gracefully
-      }
-
-      return result;
-    },
-    options
-  );
+      return result.newVersion!;
+    } finally {
+      if (!room) doc.destroy();
+    }
+  }, options);
 }
-

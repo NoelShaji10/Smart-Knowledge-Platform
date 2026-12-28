@@ -1,10 +1,12 @@
 import { Kysely } from 'kysely';
-import { Database, withSystemContext } from '@knowledge/database';
+import { Database, withSystemContext, emitAuditEvent } from '@knowledge/database';
+import { loginUser } from './login';
 import { hashPassword } from './password';
 
 export interface RegisterParams {
   email: string;
   password: string;
+  auditContext?: { ipAddress?: string; userAgent?: string };
   displayName: string;
 }
 
@@ -55,6 +57,18 @@ export async function registerUser(dbOrParams: Kysely<Database> | RegisterParams
       .returning(['id', 'email', 'display_name', 'created_at'])
       .executeTakeFirstOrThrow();
 
+    await emitAuditEvent(db, {
+      ...actualParams.auditContext, workspaceId: null, actorId: user.id, action: 'auth.register',
+      resourceType: 'user', resourceId: user.id,
+    });
     return user;
+  }, params ? dbOrParams as Kysely<Database> : undefined);
+}
+
+export function registerAndLogin(params: RegisterParams) {
+  return withSystemContext(async db => {
+    const user = await registerUser(db, params);
+    const loginRes = await loginUser(db, params);
+    return { user, loginRes };
   });
 }

@@ -84,6 +84,8 @@ export interface DocumentsTable {
   content_tsv: Generated<unknown>;
   snapshot_key: string | null;
   snapshot_version: Generated<number>;
+  restore_epoch: Generated<number>;
+  recovery_generation: Generated<number | null>;
   fencing_token: Generated<number>;
   created_by: string;
   created_at: Generated<Date>;
@@ -99,6 +101,7 @@ export interface DocumentPermissionsTable {
 }
 
 export interface DocumentVersionsTable {
+  operation_id: Generated<string | null>;
   id: Generated<string>;
   document_id: string;
   version_number: number;
@@ -166,4 +169,3 @@ export interface Database {
   audit_events: AuditEventsTable;
   email_verification_tokens: EmailVerificationTokensTable;
 }
-

@@ -1,3 +1,4 @@
+import { liveEdit } from './fixtures/live-edit';
 import { describe, it, expect, beforeAll } from 'vitest';
 import request from 'supertest';
 import { createApiApp } from '../../apps/api-server/src/app';
@@ -145,6 +146,7 @@ describe('Document REST API Integration Tests', () => {
     const resPatch = await request(app)
       .patch(`/api/v1/workspaces/${workspaceAId}/documents/${docA1Id}`)
       .set('Authorization', `Bearer ${editorToken}`)
+      .set('X-Edit-Session', (await liveEdit(app, editorToken, workspaceAId, docA1Id)).handle)
       .send({ title: 'Patched Title A1', contentText: 'Patched Content A1' });
 
     expect(resPatch.status).toBe(200);

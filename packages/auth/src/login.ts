@@ -1,11 +1,12 @@
 import { Kysely } from 'kysely';
-import { Database, withSystemContext } from '@knowledge/database';
+import { Database, withSystemContext, emitAuditEvent } from '@knowledge/database';
 import { verifyPassword, DUMMY_HASH } from './password';
 import { issueAccessToken, issueRefreshToken } from './tokens';
 
 export interface LoginParams {
   email: string;
   password: string;
+  auditContext?: { ipAddress?: string; userAgent?: string };
 }
 
 export async function loginUser(dbOrParams: Kysely<Database> | LoginParams, params?: LoginParams) {
@@ -43,6 +44,10 @@ export async function loginUser(dbOrParams: Kysely<Database> | LoginParams, para
 
     const refreshTokenData = await issueRefreshToken(db, user.id);
 
+    await emitAuditEvent(db, {
+      ...actualParams.auditContext, workspaceId: null, actorId: user.id, action: 'auth.login',
+      resourceType: 'user', resourceId: user.id,
+    });
     return {
       user: {
         id: user.id,
@@ -55,5 +60,5 @@ export async function loginUser(dbOrParams: Kysely<Database> | LoginParams, para
       rawRefreshToken: refreshTokenData.rawToken,
       refreshExpiresAt: refreshTokenData.expiresAt,
     };
-  });
+  }, params ? dbOrParams as Kysely<Database> : undefined);
 }

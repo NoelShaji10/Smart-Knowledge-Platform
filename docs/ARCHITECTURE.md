@@ -231,7 +231,7 @@ API Server ──HTTP──► LiteLLM Proxy (streamed generation)
 API Server ──SQL──► PostgreSQL (FTS, CRUD, permissions)
 ```
 
-No service calls another application service synchronously. All inter-service coordination is through PostgreSQL (shared state + pg-boss jobs) and Redis (pub/sub).
+Workers coordinate through PostgreSQL and Redis. The API and collaboration processes also use the approved private synchronous command path in §5 for document operations and replica coordination.
 
 ---
 
@@ -285,7 +285,9 @@ CREATE TABLE documents (
                         setweight(to_tsvector('english', content_text), 'B')
                     ) STORED,
     snapshot_key    TEXT,                               -- S3/MinIO key for latest CRDT snapshot
-    snapshot_version BIGINT NOT NULL DEFAULT 0,
+    snapshot_version BIGINT NOT NULL DEFAULT 0,  -- public checkpoint number
+    recovery_generation BIGINT,               -- committed save identity, null for legacy
+    fencing_token BIGINT NOT NULL DEFAULT 0,  -- lease high-water mark
     created_by      UUID NOT NULL REFERENCES users(id),
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -312,9 +314,9 @@ CREATE TABLE document_permissions (
 
 ```sql
 -- Internal CRDT recovery snapshots (high-frequency, not user-visible)
--- These are overwritten in-place per document; only the latest is kept.
--- Historical snapshots are stored in MinIO at: snapshots/{doc_id}/latest.yjs
--- The documents table tracks the current snapshot via snapshot_key + snapshot_version.
+-- Store each upload under a new document-scoped key.
+-- Read the committed object by documents.snapshot_key.
+-- Recovery generation advances on publication, including version checkpoints.
 -- No separate table needed — the documents row IS the recovery snapshot pointer.
 
 -- User-visible version history (explicit checkpoints)
@@ -322,7 +324,8 @@ CREATE TABLE document_versions (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     document_id     UUID NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
     version_number  BIGINT NOT NULL,
-    snapshot_key    TEXT NOT NULL,          -- S3/MinIO key (versions/{doc_id}/{version}.yjs)
+    snapshot_key    TEXT,                   -- actual version object key
+    operation_id    UUID,                   -- unique with document_id for retried commands
     content_text    TEXT,                   -- plaintext at this version (for display)
     title           TEXT,                   -- document title at this version
     created_by      UUID REFERENCES users(id),
@@ -338,8 +341,8 @@ CREATE INDEX idx_doc_versions_doc ON document_versions(document_id, version_numb
 
 | Tier | Purpose | Location | Frequency | Retention |
 |---|---|---|---|---|
-| **Recovery snapshot** | CRDT crash recovery, room initialization | `snapshots/{doc_id}/latest.yjs` in MinIO, pointer in `documents.snapshot_key` | Every ~2s of inactivity (debounced) | Overwritten in-place (only latest kept) |
-| **Version checkpoint** | User-visible history, "restore to version" (FR-3) | `versions/{doc_id}/{version}.yjs` in MinIO, row in `document_versions` | On: (1) explicit user save, (2) configurable interval (e.g., every 30 minutes of active editing), (3) last editor disconnects (session end) | Retained per workspace retention policy |
+| **Recovery snapshot** | CRDT crash recovery, room initialization | `snapshots/{doc_id}/{attempt}/{sha256}/latest.yjs` in MinIO, pointer in `documents.snapshot_key` | Every ~2s of inactivity (debounced) | Immutable objects. Keep all referenced generations. |
+| **Version checkpoint** | User-visible history, "restore to version" (FR-3) | `versions/{doc_id}/{attempt}/{sha256}/{version}.yjs` in MinIO, row in `document_versions` | On: (1) explicit user save, (2) configurable interval (e.g., every 30 minutes of active editing), (3) last editor disconnects (session end) | Retained per workspace retention policy |
 
 #### AI Suggestions
 
@@ -537,7 +540,30 @@ Client                     API Server                 PostgreSQL / Redis
 - **Single-use**: Deleted from Redis immediately after successful validation. Replay is impossible.
 - **Short-lived**: 30-second TTL. If not used within 30s, it expires automatically.
 - **Opaque**: Contains no user data. The ticket is a random key; all user context is stored server-side in Redis.
-- **Scoped**: The ticket is bound to a specific `document_id`. It cannot be used to connect to a different document.
+- **Scoped** — Redis binds the opaque ticket to the user, workspace, document and current access revision. Upgrade consumes the ticket once, checks the revision and evaluates document_access while holding a shared lock. Tickets issued before a policy change cannot be reused after regrant.
+
+#### Live authority (W3a, approved 14 December 2026)
+
+Migration 0019 creates private revision rows and advances them on membership, override, archive and deletion changes. The revision and the mutation commit together. Each server groups sockets by workspace and admitted revision. The shared lock in lock_access_revision protects a synchronous dispatch batch. Equality preserves the read and edit decisions made at admission because the revision covers their mutable inputs. A policy writer takes a conflicting lock before commit. Updating the permission predicate requires reviewing trigger coverage.
+
+Recheck after hydration, before incoming edits, sync replies, presence, flush commands and outbound updates including persistence acknowledgements. Live REST edit handles require the same revision at publication. Dispatch stops after 32 queued callbacks or a 5 ms time check between callbacks. Release the lock after enqueueing sends without waiting for transport delivery. The server cannot retract bytes already enqueued before revocation. A 2 s verification deadline closes affected sockets and discards pending work. A group queue is bounded to 2,048 entries and 8 MiB, with slow sockets disconnected.
+
+API mutations send a best-effort Redis hint on collab:access-changed after commit. Each listener owns its subscription and checks idle groups every five seconds. Lost hints may delay idle disconnect but cannot authorize a frame. A revision mismatch closes the entire affected group, including unaffected peers. Reconnect requires a fresh ticket. Already admitted changes in a newly archived room use recovery-only persistence on last disconnect. The same gate covers W5 replica delivery.
+
+### Private collaboration commands (Phase 2 W4a)
+
+The public collaboration listener (`COLLAB_PORT`, default 3001) serves health checks and WebSocket upgrades. Only the private listener serves POST requests under `/internal/documents/{id}/` for `flush`, `checkpoint`, `edit` and `restore`. Flush is a service-only maintenance operation with an empty body. The other commands accept JSON up to 64 KiB. Distributed mode adds the authenticated private `replica` endpoint for join, state, barrier and handle checks. All commands require `x-internal-key`. Actor checks use the W6a database rule. During drain, replication control remains available to finish outstanding saves.
+
+- Colocated processes use `COLLAB_INTERNAL_HOST=127.0.0.1` and `COLLAB_INTERNAL_PORT=3003`. The API defaults to HTTP loopback on that port. Port 3002 remains available for the API.
+- On separate hosts bind to a private interface and set `COLLAB_INTERNAL_URL` on the API to an HTTP(S) origin using a literal loopback, RFC 1918 or IPv6 unique-local address. Use existing private routing and TLS termination for remote traffic. Restrict access to trusted services. Never publish or proxy internal paths publicly. The API refuses redirects. Changing the bind address does not change the API destination.
+- Deployment operators provision and rotate `JWT_SECRET` and `INTERNAL_SERVICE_KEY` independently. Generate each from at least 32 cryptographically random bytes encoded as hex or canonical standard base64 with required padding. Startup checks encoding, length and separation. Randomness depends on provisioning. Coordinate rollout since each key accepts one current value. JWT rotation invalidates existing access tokens. Keep secrets and service headers out of logs.
+- Deploy matching API and collaboration configurations together. Drain old instances before switching traffic. Verify private connectivity and public 404 responses for internal paths. This change requires no migration.
+
+### Internal version authority (Phase 2 W4b)
+
+Checkpoint and restore require the service credential, user ID and workspace ID. The API binds the actor to the authenticated request. The collaboration server independently evaluates the current user's edit capability on the document in that workspace. It repeats the check after acquiring the document lease, before staging objects and inside SQL publication. A replay requires current access. Denied requests at admission or lease acquisition do not advance the database fence. Service-only flush accepts no actor or content and persists only already admitted room state.
+
+If access changes after staging begins, an unreferenced immutable upload may remain under the W1 retention policy. See the W3a dispatch boundary for revocation ordering.
 
 ### Connection Lifecycle
 
@@ -583,7 +609,7 @@ Client                    Collab Server                Redis              Postgr
   │                           │                         │                      │
   │                           │── Debounced recovery ───────────────────────────►
   │                           │   snapshot (every ~2s   │                      │
-  │                           │    of inactivity)       │   MinIO: latest.yjs  │
+  │                           │    of inactivity)       │   MinIO: unique key  │
   │                           │                         │   PG: metadata update │
   │                           │                         │   pg-boss: index job  │
 ```
@@ -606,7 +632,7 @@ Room {
 - **Created** when the first client connects to a document on this server node
 - **Loaded** from the latest MinIO recovery snapshot (or empty `Y.Doc` for new documents)
 - **Active** as long as at least one client is connected
-- **Recovery-snapshotted** on a debounce timer (e.g., 2 seconds after last edit) — overwrites `snapshots/{doc_id}/latest.yjs` in-place
+- **Recovery-snapshotted** after inactivity (2 seconds by default). Each save stages a unique object and publishes its key in PostgreSQL.
 - **Version-checkpointed** on session end (last editor disconnects) or configurable interval — creates a new `document_versions` row
 - **Evicted** from memory after all clients disconnect and final snapshot + version checkpoint are persisted
 
@@ -623,61 +649,39 @@ When the Collab Server scales to multiple instances:
 
 ### Redis Outage Recovery & Anti-Divergence Protocol
 
-> [!NOTE]
-> **Resolved (v1.1)**: Redis pub/sub is not durable. Messages published during a Redis outage are lost, which can cause silent multi-node Y.Doc divergence. The following protocol prevents this.
+#### Fenced ownership and restore ordering (W5, approved 14 December 2026)
 
-**Problem**: If Redis goes down for 10 seconds and Node A and Node B both receive edits during that window, neither node sees the other's edits. When Redis recovers, pub/sub resumes for *new* messages, but the edits made during the outage are never relayed. The two nodes now have divergent Y.Doc state.
+Distributed mode requires a distinct `COLLAB_INSTANCE_ID` on each process and the same `COLLAB_PEERS` JSON map on every process. Each name maps to a unique private HTTP(S) origin on the internal listener. Operators control membership, TLS, IP routing and the internal key. Never take destinations from users or follow redirects. Omit both settings for a single process. Do not mix deployment modes against the same documents.
 
-**Solution: Periodic state vector reconciliation**
-
-Each Collab Server instance implements a reconciliation protocol:
-
-```
-┌──────────────────────────────────────────────────────────────────┐
-│  Reconciliation Protocol (per active room, every 5 seconds)     │
-│                                                                  │
-│  1. Each node publishes its Y.Doc state vector to Redis:         │
-│     PUBLISH doc:{id}:sv { node_id, state_vector, timestamp }    │
-│                                                                  │
-│  2. Each node receiving a foreign state vector compares it       │
-│     against its local Y.Doc state vector.                        │
-│                                                                  │
-│  3. If the foreign state vector contains entries NOT in the      │
-│     local state (i.e., the remote node has edits we're missing): │
-│     → Request missing updates via Redis:                         │
-│       PUBLISH doc:{id}:sync_request { requesting_node,           │
-│                                        state_vector }            │
-│                                                                  │
-│  4. The node with the missing edits responds:                    │
-│     → PUBLISH doc:{id}:sync_response { target_node,              │
-│                                         yjs_update_binary }      │
-│                                                                  │
-│  5. Requesting node applies the update via Y.applyUpdate().      │
-│     Yjs CRDT guarantees idempotent, conflict-free merge.         │
-└──────────────────────────────────────────────────────────────────┘
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant B as Replica
+  participant R as Redis
+  participant A as Owner
+  participant S as MinIO
+  participant P as PostgreSQL
+  C->>B: Single-use ticket, revision check
+  B->>R: Subscribe and buffer, resolve owner
+  B->>A: Private join
+  A->>B: Same-epoch state from hydrated room
+  B->>C: Initial sync after replay
+  C->>B: Authorized update
+  B->>R: Signed document update
+  R->>A: Merge with inbound origin
+  A->>B: Collect current replica state
+  A->>S: Stage immutable Yjs object
+  A->>P: Verify generation, lease, epoch and publish
+  A->>R: Committed digest and generation
+  R->>B: Confirm matching complete state
+  B->>C: Revision acknowledgement
 ```
 
-**Why this works**:
-- Yjs state vectors are compact (a map of client IDs to clocks). Comparing them is O(n) where n is the number of unique editor sessions, not document size.
-- Yjs `encodeStateAsUpdate(doc, remoteStateVector)` produces only the delta — the updates the remote node is missing.
-- Yjs updates are idempotent. Applying the same update twice is a no-op. There is no risk of data corruption from duplicate reconciliation.
-- The 5-second interval bounds the maximum divergence window to 5 seconds, regardless of Redis outage duration.
-
-**Redis outage scenario walkthrough**:
-
-| Time | Event | Node A State | Node B State |
-|---|---|---|---|
-| T+0s | Redis goes down | Has edits X | Has edits Y |
-| T+0-10s | Edits continue locally, pub/sub silent | X + X' | Y + Y' |
-| T+10s | Redis recovers | X + X' | Y + Y' |
-| T+10s | Next reconciliation tick fires | Publishes SV(X+X') | Publishes SV(Y+Y') |
-| T+10s | Nodes detect divergence | Requests Y+Y' delta | Requests X+X' delta |
-| T+10s | Delta exchange | Applies Y+Y' | Applies X+X' |
-| T+10s | **Converged** | X+X'+Y+Y' | X+X'+Y+Y' |
-
-**Fallback**: If Redis is down for longer than 30 seconds, nodes fall back to **snapshot-based reconciliation**: each node persists its Y.Doc to MinIO and broadcasts a reconciliation request when Redis recovers. Other nodes load the snapshot and merge via `Y.applyUpdate()`.
-
-**Single-node deployment**: When running a single Collab Server instance (internal alpha), this protocol is dormant — there is no cross-node divergence risk. It activates automatically when multiple instances subscribe to the same document channel.
+- Each active document has one Redis ownership lease (10 seconds, renewed during normal room checks) with a process nonce. It is separate from the short W1 document lease. Publication checks the owner while holding the SQL document row lock. On promotion, advance the database fence, load the committed base, merge same-epoch candidates and collect live states from configured peers before confirming a save. An unavailable peer can block progress even when it has no live clients.
+- Subscribe before joining. The owner establishes one committed seed for legacy plaintext. Followers never independently import that seed. A single Redis dispatcher processes authenticated `doc:{documentId}` envelopes with instance, operation, document and restore epoch. Ignore self and foreign epochs. Yjs applies duplicate structs idempotently. Replicated updates never trigger a second publication of the same update. Exchange state vectors every five seconds and upon recovery. Respond even to equal vectors because deletion sets can differ. This interval is a scheduling target, not an outage recovery guarantee.
+- Private commands route through the owner. An edit handle is rechecked against the issuing process and current PostgreSQL authority. A retry of a numbered operation must reuse its UUID. An ambiguous response is never evidence that a room is absent. Restore pauses mutation on all peers, collects same-epoch work and persists any outstanding admitted state. Migration 0020 increments `documents.restore_epoch` atomically with the restored head, version and audit. A failed barrier defers restore. A committed restore retires the old rooms, closes their sockets and requires fresh tickets. Clients warn about unconfirmed changes and never upload disconnected state.
+- On loss of ordering, pause writes and withhold confirmations. After 30 seconds each affected process can save an immutable candidate under `{id}/candidates/{epoch}/{node}/` in MinIO. Only the owner can reconcile a candidate into a new head. Preserve prior-epoch candidates separately. No new guarantee covers forced termination before a durable write.
+- Keep the W3a PostgreSQL dispatch gate for both local and remote frames. Presence expires after 30 seconds without a client refresh and clears on disconnect. Never persist awareness in Yjs snapshots. Unsubscribe on room eviction.
 
 ### Presence & Live Cursors
 
@@ -687,6 +691,10 @@ Yjs Awareness protocol handles presence:
 - Presence state is stored transiently in Redis with a TTL (e.g., 30 seconds) for the API to query ("who is currently viewing this document?")
 
 ### Snapshot Persistence & Versioning
+
+**Phase 2 W1 amendment, migration 0016.** Capture Yjs bytes and text together. Stage immutable objects outside the transaction. Lock the document row, validate the lease fence and prior committed generation, then publish the new key, generation and text atomically. Include the version row and its audit event for checkpoints and restores. Acknowledge after commit. Single-process restore updates the live room. Distributed restore retires all rooms in the old epoch. A later local edit needs its own acknowledgement.
+
+A null generation uses the legacy reader. Check mutable object provenance before advancing the old fence. Preserve numbered keys and plaintext-only records. Stop on ambiguous provenance, missing committed bytes or a digest mismatch. The first generation exceeds the old history high-water mark. Seed Redis leases above the PostgreSQL fence. A UUID `Idempotency-Key` can identify retries of a checkpoint or restore within its document. Drain legacy writers before rollout and keep unreferenced uploads until a separate cleanup policy is approved.
 
 > [!NOTE]
 > **Resolved (v1.1)**: Recovery snapshots (high-frequency, internal) are separated from user-visible version checkpoints. The debounced snapshot timer does NOT create a version history entry.
@@ -702,8 +710,8 @@ Recovery snapshot debounce timer resets (2s default)
     │       ▼
     │   Encode Y.Doc → binary
     │       │
-    │       ├── Overwrite MinIO: snapshots/{doc_id}/latest.yjs (recovery snapshot)
-    │       ├── Update PostgreSQL: documents.snapshot_key, snapshot_version++
+    │       ├── Stage immutable recovery object in MinIO
+    │       ├── Commit snapshot_key, recovery_generation and content_text together
     │       ├── Extract plaintext → update documents.content_text (triggers tsvector rebuild)
     │       ├── Enqueue pg-boss job: 'index.document' { document_id, version }
     │       └── (NO version history entry — this is a recovery snapshot only)
@@ -723,19 +731,28 @@ Version checkpoint triggers (separate from recovery snapshots):
             trigger = 'session_end'
             │
             ▼
-        Copy current Y.Doc binary → MinIO: versions/{doc_id}/{version_number}.yjs
+        Stage matching recovery and version objects under unique keys
         Insert document_versions row
         Audit: 'document.version.created'
 ```
 
-### Offline-Read Support
+### Save acknowledgements and graceful shutdown (Phase 2 W2)
 
-Per PRD: offline write is v2, offline read is v1.
+An upgraded client opts in with `persistence=1` alongside the single-use WebSocket ticket. Client sync step 2 and update frames append a local revision as a varuint. A successful persistence frame retains its original message, status and room sequence fields, then appends two varuints for that connection's committed revision and the recovery generation. Capture revisions before encoding the saved state. A Yjs state vector alone cannot establish inclusion of a deletion. Connections without the opt-in receive the original frame layout. A new client treats legacy success frames as room status only and keeps unconfirmed local edits dirty.
 
-- On document open, the client receives the full `Y.Doc` state and can cache it in IndexedDB (`y-indexeddb`)
-- If the WebSocket disconnects, the cached document remains readable
-- Edits are blocked (UI shows "reconnecting..." state) until the WebSocket re-establishes
-- On reconnect, Yjs sync protocol merges any state divergence automatically (handles the case where the server snapshot advanced while the client was disconnected)
+On last disconnect retain the room until its final revision and session-end version commit under the document lease. Retries reuse the operation ID while the revision remains unchanged. Keep one retry timer per room with exponential backoff and jitter capped at 30 seconds. A returning peer can resume the retained room. Report blocked and isolated rooms via health. Under pressure, reject new admissions instead of evicting dirty state. Isolate unsaved state after ownership loss and do not merge it into a successor automatically.
+
+SIGTERM or SIGINT stops admission and mutations. Wait for accepted operations, final snapshots and lease release before exit. While blocked, keep the process alive and expose a 503 drain status. No durable handoff or forced termination deadline is implied.
+
+### Offline read and reconnect (W3b, approved 14 December 2026)
+
+Read-only access lasts until the earlier of access-token expiry or 15 minutes after the last successful online document authorization. The browser measures from request start. An open document rechecks authorization every ten minutes and when connectivity returns. An offline refresh, new tab or restart starts locked. A stored database, local account marker or refresh cookie alone cannot authorize a read. Remote revocation cannot reach a disconnected device before revalidation or local expiry.
+
+The browser keeps grants in memory. The IndexedDB name includes the account, workspace and document. A detached y-indexeddb instance stores the confirmed snapshot in a replaceable custom entry. Only initial server hydration and persistence confirmations with no outstanding local edits populate it. A separate read-only Y.Doc renders cached bytes. Legacy document-only databases are deleted without importing them. A per-store localStorage inventory tracks inactive documents and pending deletion. A blocked delete stays queued until holders close. A deletion marker prevents persistent reuse and enables retry on reload.
+
+Logout, account switch, token expiry and denied reads clear relevant views and grants. Storage events propagate logout and revocation across tabs. Membership loss removes the workspace. A downgrade retains the authorized view but disables editing. The cache is a convenience for an authenticated browser session. This does not protect against arbitrary same-origin script execution or inspection of the local browser profile.
+
+Reconnect exchanges a new single-use ticket for a fresh session. The browser requests full server state with an empty state vector and answers the server sync request with an empty update. It never replays cached or unacknowledged edits. Editing, title PATCH and flush require both hydration and the live edit handle. The editor warns about unconfirmed changes. Server-to-server reconciliation in §5 is a separate protocol.
 
 ---
 
@@ -760,7 +777,7 @@ Every worker must produce the same result whether executed once or multiple time
 
 | Worker | Idempotency Key | Strategy | Why It's Safe to Re-Execute |
 |---|---|---|---|
-| **Indexing Worker** | `document_id + version` | Check `documents.snapshot_version` before processing. Skip if current version > job version (stale job). FTS update is a full overwrite (`UPDATE documents SET content_text = ...`) — running it twice with the same content is a no-op. | Overwrite semantics: the tsvector column is recomputed from content_text, which is a deterministic extraction from the snapshot. Same input → same output. |
+| **Indexing Worker** | `document_id + version` | Match the committed `documents.recovery_generation` before processing. Use `snapshot_version` only for legacy rows. FTS update is a full overwrite (`UPDATE documents SET content_text = ...`) — running it twice with the same content is a no-op. | Overwrite semantics: the tsvector column is recomputed from content_text, which is a deterministic extraction from the snapshot. Same input → same output. |
 | **Embedding Worker** | `document_id + chunk_index + content_hash` | Qdrant upsert uses a **deterministic point ID**: `UUID5(document_id + chunk_index)`. Upserting the same vector+payload to the same point ID is an idempotent overwrite. Before embedding, compare `content_hash` in job payload against Qdrant payload — skip if unchanged. | Deterministic IDs + upsert = idempotent. Re-embedding the same text produces the same vector (embeddings are deterministic for the same model). |
 | **AI Suggestion Worker** | `document_id + version + type + prompt_hash` | Before inserting a suggestion, query `ai_suggestions` for an existing row with the same `document_id + prompt_hash + type` in `pending` status. If found, skip. | Deduplication check prevents duplicate suggestions. If the check fails (race condition), the worst case is a duplicate pending suggestion — low-severity, visible to user. |
 | **Permission Sync Worker** | `document_id + sorted(user_ids) + action` | Read current permissions from PostgreSQL (source of truth), recompute the full `permitted_user_ids` list, and overwrite the Qdrant payload. Do NOT apply incremental grant/revoke — always recompute from source. | Full recomputation from PostgreSQL means the result is always correct regardless of how many times or in what order jobs are processed. |
@@ -808,10 +825,10 @@ Enqueue                     pg-boss                        Worker
 The Collab Server's hot path is:
 
 ```
-Receive Yjs update → Apply to Y.Doc → Broadcast via Redis → Done
+Receive Yjs update → Lock and verify revision → Apply authorized update → Enqueue authorized sends → Release lock
 ```
 
-Snapshot persistence and job enqueuing happen on the **debounced snapshot timer**, not on every keystroke. Even if PostgreSQL is temporarily slow, the editing loop is unaffected — edits are held in memory and the snapshot timer simply fires later. This enforces the PRD requirement that "AI latency can never affect editing latency."
+Snapshot persistence and job enqueuing remain debounced. Authorization uses PostgreSQL during dispatch. AI and indexing stay asynchronous.
 
 ### Re-indexing Strategy
 
@@ -1171,10 +1188,12 @@ owner > admin > editor > viewer
 
 ### Permission Resolution
 
-For any operation on a document, the effective role is resolved as:
+Phase 2 W6a uses the PostgreSQL predicate in migration 0017. Every decision binds the authenticated user to the transaction. The batch function joins the requested document IDs to their actual workspace. Missing rows grant nothing.
 
 ```
 effective_role(user, document) =
+    IF no membership in the document's workspace OR workspace mismatch: DENY
+    IF workspace_members.role = 'owner': owner
     IF document_permissions has entry for (document_id, user_id):
         IF role = 'none': DENY
         ELSE: document_permissions.role
@@ -1182,7 +1201,15 @@ effective_role(user, document) =
         workspace_members.role (workspace-level default)
 ```
 
-Document-level permissions **override** workspace-level, they do not merge. A workspace editor can be explicitly set to 'viewer' or 'none' on a specific document.
+Explicit restrictions apply to admins. Workspace administration remains independent. An owner can recover a restricted admin's access. An editor with write access can manage permissions on their own documents, excluding changes to themselves, owners and admins. Editors can move editable documents. Archive and unarchive require owner or admin authority with edit rights. An archived document is read-only. Document edit grants never grant workspace administration.
+
+### Live REST editing (Phase 2 W6a)
+
+After both Yjs synchronization steps, the collaboration server sends frame type 3 with a random 32-byte handle encoded as a hex string using the existing variable-length string codec. The browser holds it in memory and sends it in the `X-Edit-Session` header on title or body PATCH requests for that document. Do not log the header. The upgrade ticket is single-use and cannot serve as this proof.
+
+The API forwards the edit to the private `/internal/documents/{id}/edit` command. The room verifies the live socket, actor, workspace, document and current PostgreSQL authority. Title-only edits run under the user context. Plaintext body replacements use a staged Yjs document and W1 recovery publication, then broadcast the committed delta. Reject unsafe replacements of formatted content or a changed room with a conflict. Use Yjs for structured edits. The internal JSON limit includes metadata. An unavailable room or failed verification cannot fall back to a direct text write.
+
+Deploy the migration, collaboration server, API and browser together. Older clients must reconnect and supply a handle. Keep traffic on one collaboration process until distributed routing is verified. See W3a for established-socket revocation.
 
 ### Middleware Stack
 
@@ -1358,6 +1385,16 @@ Audit writes are **synchronous** (in the same database transaction as the operat
 
 For operations where transactional consistency isn't possible (e.g., audit of an external API call), the audit write is best-effort with a retry mechanism.
 
+### Phase 2 audit boundaries (W6b)
+
+The service that changes SQL state passes its Kysely transaction to `emitAuditEvent`. Record membership removal and workspace deletion while the caller still has authority. Account events use the auth service's transaction with a null workspace. Verification requests record challenge persistence, not SMTP delivery. Invitation events likewise describe database transitions.
+
+The collaboration publisher records one event per committed version operation. Retry with the same `Idempotency-Key`. A recovery-only publication records `document.updated` with its generation and the last known writer, or a null actor for unattributed maintenance. This identifies the snapshot writer and does not enumerate every contributor.
+
+Ticket issuance stores the opaque ticket in Redis and retries the SQL audit up to three times with a stable event ID and creation time. If all attempts fail, withhold the ticket and attempt deletion. The 30-second TTL bounds residual Redis state. A recorded issuance does not prove receipt or a successful upgrade.
+
+Migration 0018 grants the runtime role SELECT and INSERT through the parent only. User-scoped inserts require the bound actor and workspace membership. Existing partitions have no direct runtime grants. The migration role no longer grants blanket DML on new public tables. Future migrations must grant required runtime access explicitly. Verify privileges again if the partition creator changes.
+
 ### Audit Log Properties
 
 | Property | Implementation |
@@ -1401,22 +1438,22 @@ LIMIT 100;
 
 | Scenario | Impact | Recovery |
 |---|---|---|
-| Client loses network | Client cannot send/receive edits. Other clients unaffected. | Yjs reconnect protocol: client reconnects, obtains a new WS ticket, sends its state vector, server responds with missing updates. Edits merge automatically. |
-| Collab Server crashes | All clients on that instance disconnect. In-memory Y.Doc state lost. | Clients reconnect (possibly to another instance). New instance loads latest recovery snapshot from MinIO. Any edits between last recovery snapshot and crash are lost (bounded by snapshot debounce interval: max ~2s of edits). |
-| Redis unavailable (single-node) | No impact — no cross-node fan-out needed. | N/A |
-| Redis unavailable (multi-node) | Cross-node fan-out pauses. Nodes accumulate local edits independently. | **State vector reconciliation protocol** (§5) detects divergence within 5 seconds of Redis recovery. Nodes exchange missing updates via Yjs delta encoding. Full convergence is automatic and idempotent. Maximum divergence window = Redis outage duration + 5 seconds. See §5 for detailed protocol. |
+| Client loses network | Writes stop. Confirmed content is available only during the bounded read grant. | Obtain a new ticket and hydrate a fresh document from the server. Never upload the offline view. |
+| Collab Server crashes | All clients on that instance disconnect. Memory-only edits may be lost. | Reconnect and hydrate from the committed recovery pointer. The debounce interval does not bound loss during an outage or continuous editing. |
+| Redis unavailable (single-node) | Ticket issuance and fenced persistence can stall. | Retain dirty state in memory, retry and block graceful shutdown as necessary. |
+| Redis unavailable (multi-node) | Pause edits and owner-dependent commands when ordering cannot be verified. | Revalidate the owner and SQL epoch, reconcile peers and commit before acknowledgement. See §5. |
 | Redis unavailable > 30 seconds (multi-node) | Extended divergence risk. | Nodes fall back to snapshot-based reconciliation: persist Y.Doc to MinIO, load and merge on Redis recovery. |
 
-**Mitigation for Collab Server crash**: The recovery snapshot debounce interval (2s) bounds the worst-case data loss. For critical documents with many concurrent editors, the interval can be reduced to 500ms at the cost of more MinIO writes.
+**Recovery boundary.** Acknowledged state survives a hard kill. During a prolonged storage outage, allow graceful drain to wait for recovery. Forced termination can lose any outstanding in-memory edits.
 
 ### PostgreSQL Failure
 
 | Scenario | Impact | Recovery |
 |---|---|---|
-| PostgreSQL down | No new jobs enqueued. No permission checks. No FTS. Audit writes fail. | **Editing continues** — Yjs sync uses WebSocket + Redis, not PostgreSQL. Search, AI Q&A, and admin operations are unavailable. |
+| PostgreSQL down | Access verification, audit, jobs and FTS unavailable. | Stop protected collaboration and close affected sockets. Resume only after fresh admission. |
 | Slow queries | Job processing slows. API latency increases. | Connection pool limits prevent cascading failure. Circuit breaker on API endpoints returns 503. Editing unaffected. |
 
-**Key design property**: PostgreSQL is not in the edit-propagation hot path. A PostgreSQL outage degrades search, AI, and admin features but does **not** degrade real-time editing.
+**Owner decision W3a** — Immediate permission revocation takes precedence over continued editing during PostgreSQL outages. See §5 for the dispatch boundary.
 
 ### Qdrant Failure
 

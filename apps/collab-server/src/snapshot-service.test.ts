@@ -14,7 +14,7 @@ describe('T2: Snapshot Service & Persistence', () => {
     clearAllRooms();
     vi.restoreAllMocks();
 
-    vi.spyOn(database, 'withSystemContext').mockImplementation(async () => null);
+    vi.spyOn(database, 'withSystemContext').mockResolvedValue({ fencing_token: 0, content_text: '' });
     vi.spyOn(storage, 'loadVersionSnapshot').mockImplementation(async () => null);
     vi.spyOn(storage, 'loadRecoverySnapshotWithMetadata').mockImplementation(async (docId) => {
       const data = await storage.loadRecoverySnapshot(docId);
@@ -26,6 +26,18 @@ describe('T2: Snapshot Service & Persistence', () => {
   afterEach(() => {
     clearAllRooms();
     vi.restoreAllMocks();
+  });
+
+  it('rejects a private session_end checkpoint on an archive before staging', async () => {
+    vi.mocked(database.withSystemContext).mockResolvedValue({
+      recovery_generation: 1, workspace_id: 'ws', is_archived: true, fencing_token: 1,
+    });
+    const save = vi.spyOn(storage, 'saveRecoverySnapshot').mockRejectedValue(new Error('unexpected staging'));
+    const lock = { fencingToken: 2, assertLockValid: vi.fn(), verifyOwnership: vi.fn() } as unknown as Parameters<typeof snapshotService.publishSnapshot>[2];
+    await expect(snapshotService.publishSnapshot('doc', new Y.Doc(), lock, {
+      trigger: 'session_end', actor: 'actor', workspaceId: 'ws', authorize: vi.fn(),
+    })).rejects.toThrow('archived document');
+    expect(save).not.toHaveBeenCalled();
   });
 
   describe('extractSearchableText', () => {
@@ -57,6 +69,17 @@ describe('T2: Snapshot Service & Persistence', () => {
   });
 
   describe('Snapshot Loading & Fail-Closed Behavior', () => {
+    it('does not fall back to mutable storage when a committed object GET fails', async () => {
+      vi.mocked(database.withSystemContext).mockResolvedValue({
+        recovery_generation: 7, snapshot_key: 'committed', fencing_token: 91,
+      });
+      const read = vi.spyOn(storage, 'loadRecoverySnapshot').mockRejectedValue(new Error('GET interrupted'));
+      await expect(loadRoomSnapshot('doc', new Y.Doc())).rejects.toThrow('GET interrupted');
+      expect(read).toHaveBeenCalledWith('doc', 'committed');
+      expect(storage.loadRecoverySnapshotWithMetadata).not.toHaveBeenCalled();
+      expect(storage.loadVersionSnapshot).not.toHaveBeenCalled();
+    });
+
     it('returns false and starts empty room if loadRecoverySnapshot returns null (missing snapshot)', async () => {
       vi.spyOn(storage, 'loadRecoverySnapshot').mockResolvedValue(null);
 
@@ -108,12 +131,14 @@ describe('T2: Snapshot Service & Persistence', () => {
       // Simulate connection close -> removeRoomIfEmpty
       await removeRoomIfEmpty(docId, '00000000-0000-0000-0000-000000000201');
 
-      expect(persistSpy).toHaveBeenCalledWith(docId, expect.any(Y.Doc), expect.anything());
+      // Session end already publishes recovery and history atomically.
+      expect(persistSpy).not.toHaveBeenCalled();
       expect(checkpointSpy).toHaveBeenCalledWith(
         docId,
         expect.any(Y.Doc),
         '00000000-0000-0000-0000-000000000201',
-        expect.anything()
+        expect.anything(),
+        expect.any(String)
       );
       expect(getRoom(docId)).toBeUndefined();
     });

@@ -1,4 +1,9 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import * as authority from '../../apps/collab-server/src/version-authority';
+import { getEnv } from '@knowledge/config';
+import * as storage from '@knowledge/storage';
+import { getOrCreateRoom, Y } from '../../apps/collab-server/src/room-manager';
+import { liveEdit } from './fixtures/live-edit';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import http from 'http';
 import request from 'supertest';
 import { createApiApp } from '../../apps/api-server/src/app';
@@ -54,12 +59,12 @@ describe('Regression Suite: Document Version Checkpoints and Workspace Member Do
       await ensureBucketsExist();
       isDbConnected = true;
 
-      process.env.COLLAB_PORT = String(TEST_COLLAB_PORT);
+      process.env.COLLAB_INTERNAL_URL = `http://127.0.0.1:${TEST_COLLAB_PORT}`;
       const collabApp = createCollabServer();
-      collabServer = collabApp.server;
+      collabServer = collabApp.internalServer;
       collabWss = collabApp.wss;
       await new Promise<void>((resolve) => {
-        collabServer!.listen(TEST_COLLAB_PORT, () => resolve());
+        collabServer!.listen(TEST_COLLAB_PORT, '127.0.0.1', () => resolve());
       });
 
       const sysDb = getSystemDb();
@@ -129,6 +134,7 @@ describe('Regression Suite: Document Version Checkpoints and Workspace Member Do
       docAId = doc.id;
     } catch (err) {
       console.error('Setup failed in regression test:', err);
+      if (process.env.REQUIRE_DB === '1') throw err;
       isDbConnected = false;
     }
   });
@@ -159,7 +165,7 @@ describe('Regression Suite: Document Version Checkpoints and Workspace Member Do
       expect(res.body.version.content_text).toBe('Initial Document Content for Checkpoints');
       expect(res.body.version.trigger).toBe('manual');
       expect(res.body.version.created_by).toBe(editorId);
-      expect(res.body.version.snapshot_key).toBe(`${docAId}/1.yjs`);
+      expect(res.body.version.snapshot_key).toMatch(new RegExp(`^${docAId}/[a-f0-9-]{36}/[a-f0-9]{64}/1[.]yjs$`));
     });
 
     it('allows an authorized admin to create subsequent version checkpoint with monotonic numbering', async () => {
@@ -169,6 +175,7 @@ describe('Regression Suite: Document Version Checkpoints and Workspace Member Do
       await request(app)
         .patch(`/api/v1/workspaces/${workspaceAId}/documents/${docAId}`)
         .set('Authorization', `Bearer ${adminToken}`)
+        .set('X-Edit-Session', (await liveEdit(app, adminToken, workspaceAId, docAId)).handle)
         .send({ title: 'Regression Test Document Updated', contentText: 'Updated Content V2' });
 
       const res = await request(app)
@@ -300,13 +307,13 @@ describe('Regression Suite: Document Version Checkpoints and Workspace Member Do
       // Create a user-visible version checkpoint
       const v1 = await createVersionCheckpoint(scopedOwner, workspaceAId, doc.id, ownerId, 'manual');
       expect(v1.trigger).toBe('manual');
-      expect(v1.snapshot_key).toBe(`${doc.id}/1.yjs`);
+      expect(v1.snapshot_key).toMatch(new RegExp(`^${doc.id}/[a-f0-9-]{36}/[a-f0-9]{64}/1[.]yjs$`));
 
       // Verify listDocumentVersions only returns user-visible checkpoints
       const versionsAfter = await listDocumentVersions(scopedOwner, workspaceAId, doc.id);
       expect(versionsAfter.length).toBe(1);
       expect(versionsAfter[0].trigger).toBe('manual');
-      expect(versionsAfter[0].snapshot_key).toBe(`${doc.id}/1.yjs`);
+      expect(versionsAfter[0].snapshot_key).toBe(v1.snapshot_key);
     });
   });
 
@@ -469,6 +476,74 @@ describe('Regression Suite: Document Version Checkpoints and Workspace Member Do
         .send({ role: 'editor' });
 
       expect(res.status).toBe(403);
+    });
+  });
+
+  describe('W4b internal actor authorization', () => {
+    it.each([
+      ['checkpoint', 'API'], ['restore', 'API'], ['checkpoint', 'private'], ['restore', 'private'],
+    ])('rejects %s after revocation following %s preflight', async (action, phase) => {
+      expect(isDbConnected).toBe(true);
+      const doc = await createDocument(createScopedDb(ownerId), {
+        workspaceId: workspaceAId, createdBy: ownerId, title: 'Preflight', contentText: 'active',
+      });
+      await withSystemContext(db => db.insertInto('document_versions').values({
+        document_id: doc.id, version_number: 1, created_by: ownerId, trigger: 'manual',
+        title: 'Historical', content_text: 'earlier', snapshot_key: null,
+      }).execute());
+      const room = await getOrCreateRoom(doc.id);
+      const bytes = Y.encodeStateAsUpdate(room.doc);
+      const snapshot = () => withSystemContext(async db => ({
+        document: await db.selectFrom('documents').selectAll().where('id', '=', doc.id).executeTakeFirst(),
+        versions: await db.selectFrom('document_versions').selectAll().where('document_id', '=', doc.id).execute(),
+        events: await db.selectFrom('audit_events').selectAll().where('resource_id', '=', doc.id).execute(),
+      }));
+      const before = await snapshot();
+      const save = vi.spyOn(storage, 'saveRecoverySnapshot');
+      const version = vi.spyOn(storage, 'saveVersionSnapshot');
+      const send = globalThis.fetch;
+      const revoke = () => withSystemContext(db => db.insertInto('document_permissions').values({
+        document_id: doc.id, user_id: editorId, role: 'viewer', granted_by: ownerId,
+      }).execute());
+      const check = authority.assertVersionActor;
+      const privateCheck = vi.spyOn(authority, 'assertVersionActor').mockImplementationOnce(async (...args) => {
+        await check(...args);
+        if (phase === 'private') await revoke();
+      });
+      const intercept = vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async (url, options) => {
+        expect(String(url)).toContain('/internal/documents/' + doc.id + '/' + action);
+        if (phase === 'API') await revoke();
+        return send(url, options);
+      });
+      try {
+        const endpoint = '/api/v1/workspaces/' + workspaceAId + '/documents/' + doc.id + '/versions';
+        const res = await request(app).post(endpoint + (action === 'restore' ? '/1/restore' : ''))
+          .set('Authorization', 'Bearer ' + editorToken);
+        expect(intercept).toHaveBeenCalled();
+        if (phase === 'private') expect(privateCheck).toHaveBeenCalledTimes(2);
+        expect.soft(res.status).toBe(403);
+        expect.soft(await snapshot()).toEqual(before);
+        expect.soft(Y.encodeStateAsUpdate(room.doc)).toEqual(bytes);
+        expect.soft(save).not.toHaveBeenCalled();
+        expect(version).not.toHaveBeenCalled();
+      } finally {
+        privateCheck.mockRestore();
+        intercept.mockRestore();
+        save.mockRestore();
+        version.mockRestore();
+      }
+    });
+
+    it.each(['checkpoint', 'restore'])('binds %s to the actual workspace and user', async action => {
+      expect(isDbConnected).toBe(true);
+      const endpoint = '/internal/documents/' + docAId + '/' + action;
+      const command = action === 'restore' ? { versionNumber: 1 } : {};
+      for (const [workspaceId, userId] of [[workspaceBId, ownerId], [workspaceAId, externalUserId], [workspaceAId, viewerId]]) {
+        await request(collabServer!).post(endpoint).set('x-internal-key', getEnv().INTERNAL_SERVICE_KEY)
+          .send({ workspaceId, userId, ...command }).expect(403);
+      }
+      await request(collabServer!).post(endpoint).set('x-internal-key', getEnv().INTERNAL_SERVICE_KEY)
+        .send({ userId: ownerId, ...command }).expect(400);
     });
   });
 });

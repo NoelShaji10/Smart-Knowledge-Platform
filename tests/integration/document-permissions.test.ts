@@ -118,7 +118,7 @@ describe('Document Permission Service & Middleware Integration Tests', () => {
     // Verify Editor cannot set document permissions
     await expect(
       setDocumentPermission(scopedDb, workspaceA_id, docA_id, viewer_id, 'editor', editor_id)
-    ).rejects.toThrow('Only workspace owners and admins can manage document permissions');
+    ).rejects.toThrow('Document permission management denied');
   });
 
   it('restricts VIEWER capabilities (read allowed; edit, move, archive, manage_permissions denied)', async () => {

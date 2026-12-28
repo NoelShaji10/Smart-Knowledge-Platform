@@ -41,22 +41,22 @@ describe('Security Test: NULL-workspace Audit Event RLS Isolation', () => {
     const ws = await createWorkspace(systemDb, user.id, 'Audit RLS Workspace');
 
     // 1. Emit a global account audit event (workspace_id = NULL)
-    await emitAuditEvent(systemDb, {
+    await withSystemContext(db => emitAuditEvent(db, {
       workspaceId: null,
       actorId: user.id,
       action: 'auth.login',
       resourceType: 'user',
       resourceId: user.id,
-    });
+    }));
 
     // 2. Emit a workspace audit event (workspace_id = ws.id)
-    await emitAuditEvent(systemDb, {
+    await withSystemContext(db => emitAuditEvent(db, {
       workspaceId: ws.id,
       actorId: user.id,
       action: 'workspace.settings.updated',
       resourceType: 'workspace',
       resourceId: ws.id,
-    });
+    }));
 
     // 3. System DB (unscoped) can see both events
     const allSystemEvents = await withSystemContext(async (sysDb) => {
@@ -67,7 +67,7 @@ describe('Security Test: NULL-workspace Audit Event RLS Isolation', () => {
         .execute();
     });
 
-    const nullWorkspaceEvent = allSystemEvents.find((e) => e.workspace_id === null);
+    const nullWorkspaceEvent = allSystemEvents.find((e) => e.workspace_id === null && e.action === 'auth.login');
     expect(nullWorkspaceEvent).toBeDefined();
     expect(nullWorkspaceEvent?.action).toBe('auth.login');
 
@@ -86,7 +86,7 @@ describe('Security Test: NULL-workspace Audit Event RLS Isolation', () => {
     const rlsNullEvent = rlsEvents.find((e) => e.workspace_id === null);
     expect(rlsNullEvent).toBeUndefined(); // NULL workspace audit events CANNOT be read through RLS user context!
 
-    const rlsWsEvent = rlsEvents.find((e) => e.workspace_id === ws.id);
+    const rlsWsEvent = rlsEvents.find((e) => e.workspace_id === ws.id && e.action === 'workspace.settings.updated');
     expect(rlsWsEvent).toBeDefined(); // Workspace-scoped audit event IS readable by owner
   });
 });

@@ -15,6 +15,6 @@ export function rlsMiddleware(req: Request, _res: Response, next: NextFunction) 
     return;
   }
 
-  req.db = createScopedDb(req.user.userId);
+  req.db = createScopedDb(req.user.userId, { ipAddress: req.ip, userAgent: req.get('user-agent') });
   next();
 }

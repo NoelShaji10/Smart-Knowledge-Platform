@@ -18,7 +18,9 @@ export async function createVersionCheckpoint(
   documentId: string,
   userId: string,
   trigger: VersionTrigger = 'manual',
+  operationId?: string,
 ) {
+  if (userId !== scopedDb.userId) throw new AppError('Version operation denied', 403);
   // Pre-flight check: ensure document exists in workspace and is not archived
   const doc = await scopedDb.execute(async (db) => {
     return await db
@@ -38,13 +40,13 @@ export async function createVersionCheckpoint(
   }
 
   const env = getEnv();
-  const collabPort = env.COLLAB_PORT || '3001';
   const checkpointController = new AbortController();
   const checkpointTimeout = setTimeout(() => checkpointController.abort(), 10000);
 
   try {
-    const res = await fetch(`http://127.0.0.1:${collabPort}/internal/documents/${documentId}/checkpoint`, {
+    const res = await fetch(`${env.COLLAB_INTERNAL_URL}/internal/documents/${documentId}/checkpoint`, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         'Content-Type': 'application/json',
         'x-internal-key': env.INTERNAL_SERVICE_KEY,
@@ -53,6 +55,7 @@ export async function createVersionCheckpoint(
         workspaceId,
         userId,
         trigger,
+        operationId,
       }),
       signal: checkpointController.signal,
     });
@@ -188,7 +191,7 @@ export async function getDocumentVersion(
     // If snapshot exists and content_text is missing, extract preview from snapshot
     if (!versionRow.content_text && versionRow.snapshot_key) {
       try {
-        const bytes = await loadVersionSnapshot(documentId, versionNumber);
+        const bytes = await loadVersionSnapshot(documentId, versionNumber, versionRow.snapshot_key);
         if (bytes && bytes.length > 0) {
           const tempDoc = new Y.Doc();
           Y.applyUpdate(tempDoc, bytes);
@@ -219,7 +222,9 @@ export async function restoreVersion(
   documentId: string,
   versionNumber: number,
   userId: string,
+  operationId?: string,
 ) {
+  if (userId !== scopedDb.userId) throw new AppError('Version operation denied', 403);
   // Pre-flight read-only checks: ensure document exists and is not archived (WITHOUT holding a transaction or row lock)
   const doc = await scopedDb.execute(async (db) => {
     return db
@@ -247,15 +252,15 @@ export async function restoreVersion(
   // Step A: Delegate to Collab Server under unified per-document lock
   // NO DB lock or transaction is held during this internal HTTP call
   const env = getEnv();
-  const collabPort = env.COLLAB_PORT || '3001';
 
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10000);
     let res: Response;
     try {
-      res = await fetch(`http://127.0.0.1:${collabPort}/internal/documents/${documentId}/restore`, {
+      res = await fetch(`${env.COLLAB_INTERNAL_URL}/internal/documents/${documentId}/restore`, {
         method: 'POST',
+        redirect: 'error',
         headers: {
           'Content-Type': 'application/json',
           'x-internal-key': env.INTERNAL_SERVICE_KEY,
@@ -264,6 +269,7 @@ export async function restoreVersion(
           workspaceId,
           versionNumber,
           userId,
+          operationId,
         }),
         signal: controller.signal,
       });
@@ -273,15 +279,18 @@ export async function restoreVersion(
 
     if (res.status === 200) {
       const body = (await res.json()) as any;
+      // The epoch belongs to the private replication protocol.
+      if (body.document) delete body.document.restore_epoch;
       return {
         document: body.document,
         newVersion: body.newVersion,
       };
     } else if (res.status === 401) {
       throw new Error('Collab server authentication failed');
+    } else if (res.status === 503) {
+      throw new AppError('Collaboration ordering unavailable', 503);
     } else if (res.status === 403) {
-      const errBody = (await res.json().catch(() => ({}))) as any;
-      throw new Error(errBody.error || 'Forbidden: User does not have edit permissions on this document');
+      throw new AppError('Version operation denied', 403);
     } else if (res.status === 404) {
       throw new Error('Document or version not found');
     } else {
@@ -289,6 +298,7 @@ export async function restoreVersion(
       throw new Error(errBody.error || `Collab server error: ${res.statusText}`);
     }
   } catch (err: any) {
+    if (err instanceof AppError) throw err;
     if (err.name === 'AbortError') {
       throw new Error('Collab server timed out during version restore');
     }

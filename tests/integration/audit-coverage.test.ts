@@ -1,3 +1,8 @@
+import { createDocument } from '../../apps/api-server/src/lib/document-service';
+import { createScopedDb } from '@knowledge/database';
+import { getRedisClient } from '@knowledge/redis';
+import { vi } from 'vitest';
+import * as audit from '../../apps/api-server/src/lib/audit';
 import { describe, it, expect, beforeAll } from 'vitest';
 import request from 'supertest';
 import { createApiApp } from '../../apps/api-server/src/app';
@@ -38,6 +43,45 @@ describe('LOW 7: Audit Coverage (Workspace Deletion & Refresh Events)', () => {
     }
   });
 
+  it('rolls back document creation on failure before or after audit insert', async () => {
+    expect(isDbConnected).toBe(true);
+    for (const after of [false, true]) {
+      const emit = audit.emitAuditEvent;
+      let id: string | undefined;
+      const spy = vi.spyOn(audit, 'emitAuditEvent').mockImplementationOnce(async (db, event) => {
+        id = event.resourceId;
+        if (after) await emit(db, event);
+        throw new Error('injected audit failure');
+      });
+      try {
+        await request(app).post('/api/v1/workspaces/' + workspaceId + '/documents')
+          .set('Authorization', 'Bearer ' + ownerToken).send({ title: 'rollback' }).expect(500);
+        expect(id).toBeTruthy();
+        await withSystemContext(async db => {
+          expect.soft(await db.selectFrom('documents').where('id', '=', id!).select('id').execute()).toEqual([]);
+          expect.soft(await db.selectFrom('audit_events').where('resource_id', '=', id!).select('id').execute()).toEqual([]);
+        });
+      } finally { spy.mockRestore(); }
+    }
+  });
+
+  it('retries ticket audit with one event after a transient error', async () => {
+    const doc = await createDocument(createScopedDb(ownerUser.id), {
+      title: 'ticket', createdBy: ownerUser.id, workspaceId,
+    });
+    const spy = vi.spyOn(audit, 'emitAuditEvent').mockRejectedValueOnce(new Error('audit unavailable'));
+    try {
+      const ticket = await request(app).post('/api/v1/ws/ticket').set('Authorization', 'Bearer ' + ownerToken)
+        .send({ workspaceId, documentId: doc.id }).expect(200);
+      expect(spy).toHaveBeenCalledTimes(2);
+      const events = await withSystemContext(db => db.selectFrom('audit_events').selectAll()
+        .where('resource_id', '=', doc.id).where('action', '=', 'ws.ticket.issued').execute());
+      expect(events).toHaveLength(1);
+      expect(JSON.stringify(events)).not.toContain(ticket.body.ticket);
+      await getRedisClient().del('ws_ticket:' + ticket.body.ticket);
+    } finally { spy.mockRestore(); }
+  });
+
   it('emits auth.token.refreshed audit event on token refresh', async () => {
     if (!isDbConnected) return;
 
@@ -52,11 +96,12 @@ describe('LOW 7: Audit Coverage (Workspace Deletion & Refresh Events)', () => {
       return db
         .selectFrom('audit_events')
         .where('action', '=', 'auth.token.refreshed')
+        .where('actor_id', '=', ownerUser.id)
         .selectAll()
         .execute();
     });
 
-    expect(auditEvents.length).toBeGreaterThan(0);
+    expect(auditEvents).toHaveLength(1);
   });
 
   it('emits workspace.deleted audit event on workspace deletion', async () => {

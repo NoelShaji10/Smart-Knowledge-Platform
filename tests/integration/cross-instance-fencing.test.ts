@@ -1,4 +1,10 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import * as storage from '@knowledge/storage';
+import * as snapshots from '../../apps/collab-server/src/snapshot-service';
+import { execFile } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
+import { once } from 'node:events';
 
 import { runMigrations, getSystemDb, withSystemContext } from '@knowledge/database';
 import { registerUser } from '@knowledge/auth';
@@ -30,9 +36,13 @@ import {
   restoreDocument,
   clearAllRooms,
   flushRoomPersistence,
+  createDocumentCheckpoint,
   syncDocumentFencingToken,
   Y,
   ClientConnection,
+  addConnectionToRoom,
+  removeConnectionFromRoom,
+  persistenceHealth,
 } from '../../apps/collab-server/src/room-manager';
 import {
   loadRoomSnapshot,
@@ -82,6 +92,342 @@ describe('Real Cross-Instance Distributed Fencing Integration Tests', () => {
 
   afterAll(async () => {
     clearAllRooms();
+  });
+
+  it.each([false, true])('recovers acknowledged rich text after writer exit (history=%s)', async (history) => {
+    const { id } = await createTestDoc('Restart recovery');
+    // Use the same source aliases as Vitest, independent of local dist builds.
+    const resolve = createRequire(join(process.cwd(), 'package.json')).resolve;
+    const viteNode = resolve('vite-node/package.json', { paths: [dirname(resolve('vitest'))] });
+    const writer = execFile(process.execPath, [
+      join(dirname(viteNode), 'vite-node.mjs'),
+      '--config', 'vitest.config.ts', 'tests/integration/fixtures/recovery-writer.ts',
+    ], {
+      timeout: 15000,
+      env: {
+        ...process.env,
+        DOCUMENT_ID: id,
+        WORKSPACE_ID: workspaceId,
+        ACTOR_ID: userId,
+        WITH_HISTORY: String(history),
+      },
+    });
+    let stdout = '';
+    let stderr = '';
+    let terminated = false;
+    writer.stderr!.on('data', data => { stderr += data; });
+    writer.stdout!.on('data', data => {
+      stdout += data;
+      if (/^STATE=.+\n/m.test(stdout)) terminated = writer.kill('SIGKILL');
+    });
+    await once(writer, 'close');
+    if (!terminated) throw new Error('Writer did not acknowledge before exit: ' + stderr);
+    const expected = stdout.match(/^STATE=(.+)$/m)?.[1];
+    if (!expected) throw new Error('Writer exited without a Yjs state');
+    const markup = `<paragraph>${history ? 'Earlier ' : ''}<bold>Acknowledged</bold></paragraph>`;
+    const original = new Y.Doc();
+    try {
+      Y.applyUpdate(original, Buffer.from(expected, 'base64'));
+      expect(original.getXmlFragment('default').toString()).toBe(markup);
+    } finally {
+      original.destroy();
+    }
+    const rows = await withSystemContext(db => db.selectFrom('document_versions')
+      .select('version_number').where('document_id', '=', id).execute());
+    expect(rows).toHaveLength(history ? 1 : 0);
+    const reopened = await getOrCreateRoom(id);
+    const client = new Y.Doc();
+    try {
+      Y.applyUpdate(client, Y.encodeStateAsUpdate(reopened.doc));
+      expect(client.getXmlFragment('default').toString()).toBe(markup);
+      expect(Buffer.from(Y.encodeStateAsUpdate(client)).toString('base64')).toBe(expected);
+    } finally {
+      client.destroy();
+      clearAllRooms();
+    }
+  }, 30000);
+
+  it('keeps the committed bytes and acknowledgement after a post-PUT SQL rollback', async () => {
+    const { id } = await createTestDoc('Rollback');
+    const room = await getOrCreateRoom(id);
+    try {
+      room.doc.getText('default').insert(0, 'Committed');
+      await flushRoomPersistence(room);
+      const seq = room.lastPersistedSeq;
+      const before = await withSystemContext(db => db.selectFrom('documents')
+        .selectAll().where('id', '=', id).executeTakeFirstOrThrow());
+      room.doc.getText('default').insert(0, 'Rejected ');
+      // A nonexistent actor forces a real FK violation after uploading both objects.
+      await expect(createDocumentCheckpoint(id, workspaceId, crypto.randomUUID()))
+        .rejects.toMatchObject({ code: '23503' });
+      expect(room.lastPersistedSeq).toBe(seq);
+      const after = await withSystemContext(db => db.selectFrom('documents')
+        .selectAll().where('id', '=', id).executeTakeFirstOrThrow());
+      expect(after.snapshot_key).toBe(before.snapshot_key);
+      expect(after.content_text).toBe('Committed');
+      clearAllRooms();
+      expect((await getOrCreateRoom(id)).doc.getText('default').toString()).toBe('Committed');
+    } finally {
+      clearAllRooms();
+    }
+  });
+
+  it('converts verified legacy recovery before reseeding a lost Redis counter', async () => {
+    const { id } = await createTestDoc('Legacy recovery');
+    const doc = new Y.Doc();
+    doc.getText('default').insert(0, 'Legacy');
+    const key = await saveRecoverySnapshot(id, Y.encodeStateAsUpdate(doc), 42);
+    await withSystemContext(db => db.updateTable('documents').set({
+      content_text: 'Legacy', snapshot_key: key, fencing_token: 42,
+    }).where('id', '=', id).execute());
+    const room = await getOrCreateRoom(id);
+    expect(room.fencingToken).toBeGreaterThan(42);
+    expect(room.doc.getText('default').toString()).toBe('Legacy');
+    clearAllRooms();
+    await redis.del(`fence:document:${id}`);
+    const reopened = await getOrCreateRoom(id);
+    expect(reopened.fencingToken).toBeGreaterThan(room.fencingToken!);
+    expect(reopened.doc.getText('default').toString()).toBe('Legacy');
+  });
+
+  it('rejects ambiguous legacy provenance without advancing the evidence', async () => {
+    const { id } = await createTestDoc('Ambiguous');
+    const key = await saveRecoverySnapshot(id, Y.encodeStateAsUpdate(new Y.Doc()), 4);
+    await withSystemContext(db => db.updateTable('documents').set({
+      snapshot_key: key, fencing_token: 5,
+    }).where('id', '=', id).execute());
+    await expect(getOrCreateRoom(id)).rejects.toThrow('Ambiguous');
+    expect(getRoom(id)).toBeUndefined();
+    const row = await withSystemContext(db => db.selectFrom('documents').selectAll()
+      .where('id', '=', id).executeTakeFirstOrThrow());
+    expect(row.fencing_token).toBe(5);
+    expect(row.recovery_generation).toBeNull();
+  });
+
+  it('hydrates plaintext and rejects missing or corrupt commits even with history', async () => {
+    const { id } = await createTestDoc('Degraded');
+    await withSystemContext(db => db.updateTable('documents').set({ content_text: 'Legacy' })
+      .where('id', '=', id).execute());
+    expect((await getOrCreateRoom(id)).doc.getXmlFragment('default').toString()).toContain('Legacy');
+    await createDocumentCheckpoint(id, workspaceId, userId);
+    clearAllRooms();
+    const missing = `${id}/${crypto.randomUUID()}/${'0'.repeat(64)}/latest.yjs`;
+    await withSystemContext(db => db.updateTable('documents').set({ snapshot_key: missing })
+      .where('id', '=', id).execute());
+    await expect(getOrCreateRoom(id)).rejects.toThrow('Missing committed');
+    await getS3Client().send(new PutObjectCommand({
+      Bucket: BUCKET_SNAPSHOTS, Key: missing, Body: Buffer.from([0, 0]),
+    }));
+    await expect(getOrCreateRoom(id)).rejects.toThrow('Corrupt recovery');
+    expect(getRoom(id)).toBeUndefined();
+  });
+
+  it('serializes save, checkpoint and restore with one audit per operation and safe retries', async () => {
+    const { id } = await createTestDoc('Serialization');
+    const room = await getOrCreateRoom(id);
+    room.doc.getText('default').insert(0, 'First');
+    const initial = await createDocumentCheckpoint(id, workspaceId, userId);
+    room.doc.getText('default').insert(0, 'Second ');
+    const options = { operationId: crypto.randomUUID() };
+    const restoreOptions = { operationId: crypto.randomUUID() };
+    const [, checkpoint, restored] = await Promise.all([
+      flushRoomPersistence(room),
+      createDocumentCheckpoint(id, workspaceId, userId, 'manual', options),
+      restoreDocument(id, 1, userId, restoreOptions),
+    ]);
+    expect((await createDocumentCheckpoint(id, workspaceId, userId, 'manual', options)).id).toBe(checkpoint.id);
+    expect((await restoreDocument(id, 1, userId, restoreOptions)).newVersion.id).toBe(restored.newVersion.id);
+    const current = await withSystemContext(db => db.selectFrom('documents').selectAll()
+      .where('id', '=', id).executeTakeFirstOrThrow());
+    const history = await withSystemContext(db => db.selectFrom('document_versions').selectAll()
+      .where('document_id', '=', id).orderBy('version_number').execute());
+    expect(history.map(row => row.version_number)).toEqual([1, 2, 3]);
+    expect(history[0].snapshot_key).toBe(initial.snapshot_key);
+    expect(current.snapshot_version).toBe(3);
+    expect(current.recovery_generation).toBeGreaterThan(3);
+    const live = Buffer.from(Y.encodeStateAsUpdate(room.doc));
+    expect(Buffer.from((await loadRecoverySnapshot(id, current.snapshot_key!))!)).toEqual(live);
+    expect(Buffer.from((await loadVersionSnapshot(id, 3, history[2].snapshot_key))!)).toEqual(live);
+    expect(current.content_text).toBe(room.doc.getText('default').toString());
+    const audit = await withSystemContext(db => db.selectFrom('audit_events').select('action')
+      .where('resource_id', '=', id).execute());
+    expect(audit.map(row => row.action).sort()).toEqual([
+      'document.updated', 'document.version.created', 'document.version.created', 'document.version.restored',
+    ]);
+  });
+
+  it('does not flatten rich text on a conflicting room-less plaintext checkpoint', async () => {
+    const { id } = await createTestDoc('Rich conflict');
+    const room = await getOrCreateRoom(id);
+    const paragraph = new Y.XmlElement('paragraph');
+    const text = new Y.XmlText();
+    room.doc.getXmlFragment('default').push([paragraph]);
+    paragraph.push([text]);
+    text.insert(0, 'Rich', { bold: {} });
+    await flushRoomPersistence(room);
+    clearAllRooms();
+    await withSystemContext(db => db.updateTable('documents').set({ content_text: 'Conflicting' })
+      .where('id', '=', id).execute());
+    await expect(createDocumentCheckpoint(id, workspaceId, userId)).rejects.toThrow('Conflicting plaintext');
+    expect((await getOrCreateRoom(id)).doc.getXmlFragment('default').toString()).toContain('<bold>Rich</bold>');
+  });
+
+  it('keeps the last commit when an uploaded PUT loses its response', async () => {
+    const { id } = await createTestDoc('Interrupted PUT');
+    const room = await getOrCreateRoom(id);
+    room.doc.getText('default').insert(0, 'Saved');
+    await flushRoomPersistence(room);
+    const write = storage.saveRecoverySnapshot;
+    const interrupted = vi.spyOn(storage, 'saveRecoverySnapshot').mockImplementationOnce(async (...args) => {
+      await write(...args);
+      throw new Error('PUT response lost');
+    });
+    try {
+      room.doc.getText('default').insert(0, 'Unconfirmed ');
+      await expect(flushRoomPersistence(room)).rejects.toThrow('PUT response lost');
+      expect(room.lastPersistedSeq).toBeLessThan(room.docSeq);
+    } finally {
+      interrupted.mockRestore();
+      clearAllRooms();
+    }
+    expect((await getOrCreateRoom(id)).doc.getText('default').toString()).toBe('Saved');
+  });
+
+  it('never acknowledges an edit received while restore objects are staged', async () => {
+    const { id } = await createTestDoc('Acknowledgement boundary');
+    const room = await getOrCreateRoom(id);
+    room.doc.getText('default').insert(0, 'First');
+    await createDocumentCheckpoint(id, workspaceId, userId);
+    room.doc.getText('default').insert(0, 'Second ');
+    const write = storage.saveRecoverySnapshot;
+    const pending = vi.spyOn(storage, 'saveRecoverySnapshot').mockImplementationOnce(async (...args) => {
+      room.doc.getText('default').insert(0, 'Concurrent ');
+      return write(...args);
+    });
+    try {
+      await restoreDocument(id, 1, userId);
+      expect(room.lastPersistedSeq).toBeLessThan(room.docSeq);
+      expect(room.doc.getText('default').toString()).toContain('Concurrent');
+      await flushRoomPersistence(room);
+      const expected = Y.encodeStateAsUpdate(room.doc);
+      clearAllRooms();
+      expect(Y.encodeStateAsUpdate((await getOrCreateRoom(id)).doc)).toEqual(expected);
+    } finally {
+      pending.mockRestore();
+      clearAllRooms();
+    }
+  });
+
+  it('ignores abandoned numbered uploads for an explicitly plaintext-only version', async () => {
+    const { id } = await createTestDoc('Plain history');
+    const orphan = new Y.Doc();
+    orphan.getText('default').insert(0, 'Uncommitted');
+    await saveVersionSnapshot(id, 1, Y.encodeStateAsUpdate(orphan));
+    await withSystemContext(db => db.insertInto('document_versions').values({
+      document_id: id, version_number: 1, snapshot_key: null, title: 'Plain',
+      content_text: 'Database only', trigger: 'manual', created_by: userId,
+    }).execute());
+    const restored = await restoreDocument(id, 1, userId);
+    expect(restored.document.content_text).toBe('Database only');
+    expect(restored.document.recovery_generation).toBe(2);
+  });
+
+  it('waits through blocked shutdown and recovers exactly one session-end commit', async () => {
+    const { id } = await createTestDoc('Graceful drain');
+    const resolve = createRequire(join(process.cwd(), 'package.json')).resolve;
+    const cli = resolve('vite-node/package.json', { paths: [dirname(resolve('vitest'))] });
+    const { stdout } = await new Promise<{ stdout: string }>((done, fail) => {
+      execFile(process.execPath, [
+        join(dirname(cli), 'vite-node.mjs'), '--config', 'vitest.config.ts',
+        'tests/integration/fixtures/blocked-drain.ts',
+      ], {
+        timeout: 20000, env: { ...process.env, DOCUMENT_ID: id, COLLAB_PORT: '0', COLLAB_INTERNAL_PORT: '0' },
+      }, (error, stdout, stderr) => error ? fail(new Error(stderr || error.message)) : done({ stdout }));
+    });
+    expect(stdout).toContain('BLOCKED_DRAIN_VERIFIED');
+    expect(stdout).toContain('Drain complete');
+    const reopened = await getOrCreateRoom(id);
+    expect(reopened.doc.getText('default').toString()).toBe('Pending before shutdown');
+    const versions = await withSystemContext(db => db.selectFrom('document_versions')
+      .select('trigger').where('document_id', '=', id).execute());
+    expect(versions).toEqual([{ trigger: 'session_end' }]);
+    const audit = await withSystemContext(db => db.selectFrom('audit_events')
+      .select('action').where('resource_id', '=', id).execute());
+    expect(audit).toEqual([{ action: 'document.version.created' }]);
+  }, 25000);
+
+  it('rejoins during backoff, cancels eviction and closes once after an in-flight save', async () => {
+    const { id } = await createTestDoc('Rejoin');
+    const room = await getOrCreateRoom(id);
+    room.doc.getText('default').insert(0, 'Retained');
+    const fail = vi.spyOn(storage, 'saveVersionSnapshot').mockRejectedValueOnce(new Error('Offline'));
+    try {
+      await expect(removeRoomIfEmpty(id, userId)).rejects.toThrow('Offline');
+    } finally {
+      fail.mockRestore();
+    }
+    expect(persistenceHealth().blocked).toBe(1);
+    const conn: ClientConnection = { id: 'returning', userId, documentId: id, workspaceId, canEdit: true,
+      effectiveRole: 'owner', ws: { readyState: 0 } as ClientConnection['ws'] };
+    expect(await getOrCreateRoom(id, conn)).toBe(room);
+    expect(room.doc.getText('default').toString()).toBe('Retained');
+    await vi.waitFor(() => expect(room.lastPersistedSeq).toBe(room.docSeq), { timeout: 3000 });
+    expect(getRoom(id)).toBe(room);
+    room.doc.getText('default').insert(0, 'More ');
+    const save = flushRoomPersistence(room);
+    removeConnectionFromRoom(room, conn);
+    await Promise.all([save, removeRoomIfEmpty(id, userId), removeRoomIfEmpty(id, userId)]);
+    expect(getRoom(id)).toBeUndefined();
+    const versions = await withSystemContext(db => db.selectFrom('document_versions')
+      .select('content_text').where('document_id', '=', id).execute());
+    expect(versions).toEqual([{ content_text: 'More Retained' }]);
+  });
+
+  it('keeps an edit during a manual checkpoint dirty until its own commit', async () => {
+    const { id } = await createTestDoc('Late checkpoint edit');
+    const room = await getOrCreateRoom(id);
+    room.doc.getText('default').insert(0, 'Earlier');
+    const save = storage.saveVersionSnapshot;
+    const delayed = vi.spyOn(storage, 'saveVersionSnapshot').mockImplementationOnce(async (...args) => {
+      room.doc.getText('default').insert(0, 'Later ');
+      return save(...args);
+    });
+    try {
+      const version = await createDocumentCheckpoint(id, workspaceId, userId);
+      expect(version.content_text).toBe('Earlier');
+      expect(room.lastPersistedSeq).toBeLessThan(room.docSeq);
+      await flushRoomPersistence(room);
+      clearAllRooms();
+      expect((await getOrCreateRoom(id)).doc.getText('default').toString()).toBe('Later Earlier');
+    } finally {
+      delayed.mockRestore();
+    }
+  });
+
+  it('retries an ambiguous final commit without creating a second version or audit', async () => {
+    const { id } = await createTestDoc('Lost commit response');
+    const room = await getOrCreateRoom(id);
+    room.doc.getText('default').insert(0, 'Durable once');
+    const commit = snapshots.createVersionCheckpointOnSessionEnd;
+    const response = vi.spyOn(snapshots, 'createVersionCheckpointOnSessionEnd')
+      .mockImplementationOnce(async (...args) => {
+        await commit(...args);
+        throw new Error('Commit response lost');
+      });
+    try {
+      await expect(removeRoomIfEmpty(id, userId)).rejects.toThrow('Commit response lost');
+      await vi.waitFor(() => expect(getRoom(id)).toBeUndefined(), { timeout: 3000 });
+      expect(response).toHaveBeenCalledTimes(2);
+      const versions = await withSystemContext(db => db.selectFrom('document_versions')
+        .where('document_id', '=', id).select(['operation_id', 'content_text']).execute());
+      expect(versions).toEqual([{ operation_id: response.mock.calls[0][4], content_text: 'Durable once' }]);
+      const audit = await withSystemContext(db => db.selectFrom('audit_events')
+        .where('resource_id', '=', id).select('metadata').execute());
+      expect(audit).toHaveLength(1);
+      expect(audit[0].metadata.operationId).toBe(versions[0].operation_id);
+    } finally {
+      response.mockRestore();
+    }
   });
 
   it('1. normal long-running lease renewal with real Redis', async () => {
@@ -352,7 +698,8 @@ describe('Real Cross-Instance Distributed Fencing Integration Tests', () => {
     expect(Number(allVersions[2].fencing_token)).toBe(tokenB);
 
     // MinIO recovery snapshot remains Instance B's bytes!
-    const loadedRecovery = await loadRecoverySnapshot(docId);
+    expect(finalDoc.recovery_generation).toBeTruthy();
+    const loadedRecovery = await loadRecoverySnapshot(docId, finalDoc.snapshot_key!);
     expect(loadedRecovery).toBeTruthy();
     const testDoc = new Y.Doc();
     Y.applyUpdate(testDoc, loadedRecovery!);
@@ -530,6 +877,8 @@ describe('Real Cross-Instance Distributed Fencing Integration Tests', () => {
     // Client connection must receive WebSocket close code 4009 with reason 'Document superseded'
     expect(closeCode).toBe(4009);
     expect(closeReason).toBe('Document superseded');
+    expect(persistenceHealth().isolated).toBe(1);
+    expect(room.doc.getText('default').toString()).toBe('Stale Edits In Stale Room');
 
     // Stale room must be completely evicted and removed from rooms map
     expect(getRoom(docId)).toBeUndefined();
@@ -712,7 +1061,9 @@ describe('Real Cross-Instance Distributed Fencing Integration Tests', () => {
     await removeRoomIfEmpty(docId, userId);
 
     // Verify recovery snapshot in MinIO
-    const recoveryBytes = await loadRecoverySnapshot(docId);
+    const committed = await withSystemContext(db => db.selectFrom('documents')
+      .select('snapshot_key').where('id', '=', docId).executeTakeFirstOrThrow());
+    const recoveryBytes = await loadRecoverySnapshot(docId, committed.snapshot_key!);
     expect(recoveryBytes).toBeTruthy();
     const testDoc = new Y.Doc();
     Y.applyUpdate(testDoc, recoveryBytes!);

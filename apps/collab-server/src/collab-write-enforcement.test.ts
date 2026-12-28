@@ -42,7 +42,7 @@ class MockWebSocket extends EventEmitter {
 describe('Security Invariant: Collaboration Viewer Write Enforcement (T5)', () => {
   beforeEach(() => {
     clearAllRooms();
-    vi.spyOn(database, 'withSystemContext').mockImplementation(async () => null);
+    vi.spyOn(database, 'withSystemContext').mockResolvedValue({ fencing_token: 0, content_text: '' });
     vi.spyOn(storage, 'loadRecoverySnapshot').mockResolvedValue(null);
     vi.spyOn(storage, 'loadRecoverySnapshotWithMetadata').mockResolvedValue(null);
     vi.spyOn(storage, 'loadVersionSnapshot').mockResolvedValue(null);

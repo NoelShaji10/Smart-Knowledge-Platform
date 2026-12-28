@@ -1,11 +1,12 @@
 import { z } from 'zod';
 import dotenv from 'dotenv';
 import path from 'path';
+import { isIP } from 'node:net';
 import crypto from 'crypto';
 
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 dotenv.config({ path: '.env' });
-if (!process.env.DATABASE_URL) {
+if (process.env.NODE_ENV !== 'production' && !process.env.DATABASE_URL) {
   dotenv.config({ path: path.resolve(__dirname, '../../../.env.test') });
   dotenv.config({ path: '.env.test' });
 }
@@ -13,7 +14,12 @@ if (!process.env.DATABASE_URL) {
 export const baseEnvSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.string().default('3000'),
+  COLLAB_INSTANCE_ID: z.string().optional(),
+  COLLAB_PEERS: z.string().optional(),
   COLLAB_PORT: z.string().default('3001'),
+  COLLAB_INTERNAL_HOST: z.string().refine(privateAddress, 'Expected a loopback or private IP').default('127.0.0.1'),
+  COLLAB_INTERNAL_PORT: z.coerce.number().int().min(0).max(65535).default(3003),
+  COLLAB_INTERNAL_URL: z.string().optional(),
   DATABASE_URL: z.string().url().default('postgres://knowledge_app:knowledge_app@localhost:5432/knowledge'),
   MIGRATION_DATABASE_URL: z.string().url().default('postgres://app:app@localhost:5432/knowledge'),
   REDIS_URL: z.string().url().default('redis://localhost:6379'),
@@ -67,6 +73,35 @@ export function decodeStrict32ByteKey(rawInput: string): Buffer | null {
   return null;
 }
 
+function privateAddress(host: string): boolean {
+  if (isIP(host) === 6) return host === '::1' || /^f[cd]/i.test(host);
+  if (isIP(host) !== 4) return false;
+  const [a, b] = host.split('.').map(Number);
+  return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+export function privateOrigin(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return ['https:', 'http:'].includes(url.protocol) && url.port !== '0' &&
+      (value === url.origin || value === url.origin + '/') &&
+      privateAddress(url.hostname.replace(/^\[|\]$/g, ''));
+  } catch {
+    return false;
+  }
+}
+
+// Operators supply independent random material. Encoding checks cannot establish entropy.
+function productionSecret(value: string): Buffer | undefined {
+  const hex = /^[\da-f]+$/i.test(value);
+  const bytes = Buffer.from(value, hex ? 'hex' : 'base64');
+  if (bytes.length < 32 || bytes.toString(hex ? 'hex' : 'base64') !== (hex ? value.toLowerCase() : value)) return;
+  if (bytes.equals(DEV_DEFAULT_KEY_BUF) || new Set(bytes).size < 8 ||
+      ['dev-secret-jwt-key-do-not-use-in-production', 'internal-service-secret-key-min-8-chars']
+        .includes(bytes.toString())) return;
+  return bytes;
+}
+
 export const envSchema = baseEnvSchema
   .transform((data) => {
     // In production, default to 'smtp' if not set; in dev/test default to 'mock'
@@ -77,11 +112,31 @@ export const envSchema = baseEnvSchema
 
     return {
       ...data,
+      COLLAB_INTERNAL_URL: (data.COLLAB_INTERNAL_URL ?? `http://127.0.0.1:${data.COLLAB_INTERNAL_PORT}`).replace(/\/$/, ''),
       EMAIL_PROVIDER: provider as 'mock' | 'smtp',
       EMAIL_ENCRYPTION_KEY: encryptionKey,
     };
   })
   .superRefine((data, ctx) => {
+    if (!privateOrigin(data.COLLAB_INTERNAL_URL) &&
+        !(data.NODE_ENV === 'test' && data.COLLAB_INTERNAL_URL === 'http://127.0.0.1:0')) {
+      ctx.addIssue({ code: 'custom', path: ['COLLAB_INTERNAL_URL'], message: 'Expected a private HTTP(S) origin' });
+    }
+    if (data.NODE_ENV !== 'test' && data.COLLAB_INTERNAL_PORT === 0) {
+      ctx.addIssue({ code: 'custom', path: ['COLLAB_INTERNAL_PORT'], message: 'Expected a fixed private port' });
+    }
+    if (data.NODE_ENV === 'production') {
+      const jwt = productionSecret(data.JWT_SECRET);
+      const service = productionSecret(data.INTERNAL_SERVICE_KEY);
+      for (const [field, key] of [['JWT_SECRET', jwt], ['INTERNAL_SERVICE_KEY', service]] as const) {
+        if (!key) ctx.addIssue({ code: 'custom', path: [field],
+          message: 'Supply at least 32 random bytes encoded as hex or base64' });
+      }
+      if (jwt && service && jwt.equals(service)) {
+        ctx.addIssue({ code: 'custom', path: ['INTERNAL_SERVICE_KEY'], message: 'Use independent production secrets' });
+      }
+    }
+
     // 1. Validate WEB_APP_URL protocol and credentials
     try {
       const parsedUrl = new URL(data.WEB_APP_URL);
@@ -217,4 +272,3 @@ export function parseEnv(customEnv?: Record<string, string | undefined>): Env {
 export function getEnv(): Env {
   return parseEnv();
 }
-

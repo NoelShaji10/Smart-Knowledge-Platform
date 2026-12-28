@@ -1,13 +1,11 @@
-import crypto from 'crypto';
 import { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { getEnv } from '@knowledge/config';
 import {
-  registerUser,
+  registerAndLogin,
   loginUser,
   rotateRefreshToken,
-  revokeRefreshTokenByRaw,
-  revokeAllUserTokens,
+  logoutSession,
   verifyAccessToken,
   TokenReuseError,
   createEmailVerificationChallenge,
@@ -23,7 +21,6 @@ import { getEmailTransport, generateEmailVerificationEmail, getSafeReturnUrl } f
 import { rateLimiter } from '../middleware/rate-limiter';
 import { authMiddleware } from '../middleware/auth';
 import { rlsMiddleware } from '../middleware/rls';
-import { emitAuditEvent } from '../lib/audit';
 
 export const authRouter: Router = Router();
 
@@ -102,22 +99,10 @@ authRouter.post(
     try {
       const { email, password, displayName, returnUrl } = registerSchema.parse(req.body);
 
-      const user = await registerUser({ email, password, displayName });
-
-      // Automatically log in newly registered user
-      const loginRes = await loginUser({ email, password });
+      const auditContext = { ipAddress: req.ip, userAgent: req.get('user-agent') };
+      const { user, loginRes } = await registerAndLogin({ email, password, displayName, auditContext });
 
       setRefreshCookie(res, loginRes.rawRefreshToken, loginRes.refreshExpiresAt);
-
-      await emitAuditEvent(null as any, {
-        workspaceId: null,
-        actorId: user.id,
-        action: 'auth.register',
-        resourceType: 'user',
-        resourceId: user.id,
-        ipAddress: req.ip,
-        userAgent: req.get('user-agent'),
-      });
 
       // Automatically create and dispatch an initial email verification challenge
       let verificationEmailSent = false;
@@ -187,19 +172,9 @@ authRouter.post(
     try {
       const { email, password } = loginSchema.parse(req.body);
 
-      const result = await loginUser({ email, password });
+      const result = await loginUser({ email, password, auditContext: { ipAddress: req.ip, userAgent: req.get('user-agent') } });
 
       setRefreshCookie(res, result.rawRefreshToken, result.refreshExpiresAt);
-
-      await emitAuditEvent(null as any, {
-        workspaceId: null,
-        actorId: result.user.id,
-        action: 'auth.login',
-        resourceType: 'user',
-        resourceId: result.user.id,
-        ipAddress: req.ip,
-        userAgent: req.get('user-agent'),
-      });
 
       res.json({
         user: result.user,
@@ -227,19 +202,9 @@ authRouter.post(
     }
 
     try {
-      const result = await rotateRefreshToken(rawToken);
+      const result = await rotateRefreshToken(rawToken, undefined, { ipAddress: req.ip, userAgent: req.get('user-agent') });
 
       setRefreshCookie(res, result.rawRefreshToken, result.expiresAt);
-
-      await emitAuditEvent(null as any, {
-        workspaceId: null,
-        actorId: null,
-        action: 'auth.token.refreshed',
-        resourceType: 'session',
-        resourceId: crypto.randomUUID(),
-        ipAddress: req.ip,
-        userAgent: req.get('user-agent'),
-      });
 
       res.json({ accessToken: result.accessToken });
     } catch (err) {
@@ -257,21 +222,11 @@ authRouter.post('/api/v1/auth/logout', async (req: Request, res: Response) => {
   const rawToken = req.cookies?.refreshToken;
   if (rawToken) {
     try {
-      const info = await revokeRefreshTokenByRaw(rawToken);
-
-      if (info) {
-        await emitAuditEvent(null as any, {
-          workspaceId: null,
-          actorId: info.userId,
-          action: 'auth.logout',
-          resourceType: 'session',
-          resourceId: info.familyId,
-          ipAddress: req.ip,
-          userAgent: req.get('user-agent'),
-        });
-      }
+      await logoutSession(rawToken, 'current', { ipAddress: req.ip, userAgent: req.get('user-agent') });
     } catch {
-      // Ignore cleanup error
+      clearRefreshCookie(res);
+      res.status(500).json({ error: 'Logout failed' });
+      return;
     }
   }
 
@@ -287,28 +242,12 @@ authRouter.post('/api/v1/auth/logout-all', async (req: Request, res: Response) =
   }
 
   try {
-    const info = await revokeRefreshTokenByRaw(rawToken);
-
-    if (!info) {
-      clearRefreshCookie(res);
+    const revoked = await logoutSession(rawToken, 'all', { ipAddress: req.ip, userAgent: req.get('user-agent') });
+    clearRefreshCookie(res);
+    if (!revoked) {
       res.status(401).json({ error: 'Invalid refresh token' });
       return;
     }
-
-    await revokeAllUserTokens(info.userId);
-    clearRefreshCookie(res);
-
-    await emitAuditEvent(null as any, {
-      workspaceId: null,
-      actorId: info.userId,
-      action: 'auth.logout',
-      resourceType: 'session',
-      resourceId: info.userId,
-      metadata: { scope: 'all' },
-      ipAddress: req.ip,
-      userAgent: req.get('user-agent'),
-    });
-
     res.json({ ok: true });
   } catch (err) {
     clearRefreshCookie(res);
@@ -416,17 +355,6 @@ authRouter.post(
       // Finalize delivery: invalidate any older unconsumed challenges for this user
       await finalizeVerificationChallengeDelivery(challengeRes.user.id, challengeRes.challenge.tokenHash);
 
-      await emitAuditEvent(null as any, {
-        workspaceId: null,
-        actorId: challengeRes.user.id,
-        action: 'auth.email.verification_requested',
-        resourceType: 'user',
-        resourceId: challengeRes.user.id,
-        metadata: { email: challengeRes.user.email },
-        ipAddress: req.ip,
-        userAgent: req.get('user-agent'),
-      });
-
       res.json({ ok: true, message: 'If an account exists, a verification email has been sent.' });
     } catch (err) {
       next(err);
@@ -451,17 +379,6 @@ authRouter.post(
       const { token } = verifyEmailSchema.parse(req.body);
 
       const result = await verifyEmailToken(token);
-
-      await emitAuditEvent(null as any, {
-        workspaceId: null,
-        actorId: result.userId,
-        action: 'auth.email.verified',
-        resourceType: 'user',
-        resourceId: result.userId,
-        metadata: { email: result.email },
-        ipAddress: req.ip,
-        userAgent: req.get('user-agent'),
-      });
 
       res.json({
         ok: true,

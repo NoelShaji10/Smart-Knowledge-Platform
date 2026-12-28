@@ -1,6 +1,11 @@
+import type { VersionGuard } from './version-authority';
+import { randomUUID } from 'node:crypto';
+import type { Kysely } from 'kysely';
+import type { Database } from '@knowledge/database';
+import type { VersionTrigger } from '@knowledge/types';
 import * as Y from 'yjs';
 import { sql } from 'kysely';
-import { withSystemContext } from '@knowledge/database';
+import { withSystemContext, emitAuditEvent } from '@knowledge/database';
 import {
   saveRecoverySnapshot,
   loadRecoverySnapshot,
@@ -89,414 +94,283 @@ export function extractXmlText(node: Y.XmlFragment | Y.XmlElement | Y.XmlText): 
   return str;
 }
 
-export async function loadRoomSnapshot(documentId: string, doc: Y.Doc): Promise<boolean> {
-  try {
-    // 1. PostgreSQL is treated as the authoritative source for the document's current snapshot metadata
-    let docRow:
-      | {
-          snapshot_key: string | null;
-          snapshot_version: number;
-          fencing_token: string | number;
-        }
-      | undefined;
+export const publicationGuards = new WeakMap<Y.Doc, (epoch: number) => Promise<void>>();
+export function adoptGeneration(doc: Y.Doc, generation: number) {
+  generations.set(doc, generation);
+}
 
-    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(documentId);
+const generations = new WeakMap<Y.Doc, number>();
 
-    if (isUuid) {
-      try {
-        docRow = await withSystemContext(async (systemDb) => {
-          return await systemDb
-            .selectFrom('documents')
-            .where('id', '=', documentId)
-            .select(['snapshot_key', 'snapshot_version', 'fencing_token'])
-            .executeTakeFirst();
-        });
-      } catch (dbErr: any) {
-        if (dbErr?.code !== '22P02') {
-          console.error(`[collab-server] Failed to query snapshot metadata from DB for ${documentId}:`, dbErr);
-          throw dbErr;
-        }
+export function recoveryGeneration(doc: Y.Doc): number {
+  return generations.get(doc) ?? 0;
+}
+
+export function readMetadata(documentId: string) {
+  return withSystemContext(db => db.selectFrom('documents').where('id', '=', documentId)
+    .select(['restore_epoch', 'snapshot_key', 'snapshot_version', 'recovery_generation', 'fencing_token',
+      'content_text', 'title', 'workspace_id', 'created_by', 'is_archived'])
+    .executeTakeFirst());
+}
+
+export function importPlaintext(doc: Y.Doc, text: string) {
+  const paragraph = new Y.XmlElement('paragraph');
+  doc.getXmlFragment('default').push([paragraph]);
+  if (text) paragraph.push([new Y.XmlText(text)]);
+}
+
+// Legacy REST clients can PATCH content_text between room-less manual checkpoints.
+// Only replace text in the unformatted, single-paragraph shape we import above.
+export function applyPlaintextCheckpoint(doc: Y.Doc, value: string) {
+  if (extractSearchableText(doc) === value) return;
+  const root = getAuthoritativeDefaultType(doc);
+  if (root instanceof Y.XmlFragment && !root.length && doc.share.size === 1) {
+    importPlaintext(doc, value);
+    return;
+  }
+  const paragraph = root instanceof Y.XmlFragment && root.length === 1 ? root.get(0) : null;
+  if (doc.share.size !== 1 || !(paragraph instanceof Y.XmlElement) ||
+      paragraph.nodeName !== 'paragraph' || Object.keys(paragraph.getAttributes()).length ||
+      paragraph.length > 1) throw new Error('Conflicting plaintext and structured snapshot');
+  const text = paragraph.length ? paragraph.get(0) : null;
+  if (!text) {
+    paragraph.push([new Y.XmlText(value)]);
+  } else if (text instanceof Y.XmlText && text.toDelta().every(
+    (part: { insert: unknown; attributes?: object }) =>
+      typeof part.insert === 'string' && !Object.keys(part.attributes ?? {}).length
+  )) {
+    text.delete(0, text.length);
+    text.insert(0, value);
+  } else {
+    throw new Error('Conflicting plaintext and formatted snapshot');
+  }
+}
+
+export async function loadRoomSnapshot(documentId: string, doc: Y.Doc, manual = false): Promise<boolean> {
+  const row = await readMetadata(documentId);
+  if (!row) throw new Error('Document not found');
+  generations.set(doc, Number(row.recovery_generation ?? 0));
+  if (row.recovery_generation != null) {
+    if (!row.snapshot_key) throw new Error('Missing committed recovery reference');
+    const bytes = await loadRecoverySnapshot(documentId, row.snapshot_key);
+    if (!bytes?.length) throw new Error('Missing committed recovery snapshot');
+    Y.applyUpdate(doc, bytes);
+    if (manual) applyPlaintextCheckpoint(doc, row.content_text);
+    return true;
+  }
+
+  // A numbered legacy pointer takes precedence over an unrelated mutable upload.
+  const version = Number(row.snapshot_version ?? 0);
+  const key = row.snapshot_key;
+  if ((key && !key.endsWith('/latest.yjs')) || (!key && version > 0)) {
+    const history = await withSystemContext(db => db.selectFrom('document_versions')
+      .where('document_id', '=', documentId).where('version_number', '=', version)
+      .selectAll().executeTakeFirst());
+    if (history && history.snapshot_key === null) {
+      if (key || row.content_text !== (history.content_text ?? '')) {
+        throw new Error('Ambiguous plaintext recovery snapshot');
       }
-    }
-
-    const dbFencingToken = docRow ? Number(docRow.fencing_token || 0) : 0;
-    const dbSnapshotVersion = docRow ? Number(docRow.snapshot_version || 1) : 1;
-
-    // 2. Load latest.yjs with its fencing metadata
-    let recoveryResult = await loadRecoverySnapshotWithMetadata(documentId).catch((err: any) => {
-      const isNotFound =
-        err.name === 'NoSuchKey' ||
-        err.name === 'NotFound' ||
-        err.code === 'NoSuchKey' ||
-        err.$metadata?.httpStatusCode === 404;
-      if (isNotFound) return null;
-      throw err;
-    });
-
-    // Support fallback in test environments without DB row where loadRecoverySnapshot was mocked
-    if (!recoveryResult && !docRow) {
-      const fallbackBytes = await loadRecoverySnapshot(documentId);
-      if (fallbackBytes && fallbackBytes.length > 0) {
-        Y.applyUpdate(doc, fallbackBytes);
-        return true;
-      }
-    }
-
-    // 3. Compare object fencing token against authoritative DB fencing token:
-    // Invariant: PostgreSQL committed state is authoritative.
-    // - If recoveryResult.fencingToken > dbFencingToken: The recovery object was written with an uncommitted or aborted fencing generation! It MUST be rejected.
-    // - If recoveryResult.fencingToken < dbFencingToken: The recovery object is stale! It MUST be rejected.
-    // - If recoveryResult.fencingToken === dbFencingToken: The recovery object matches the authoritative DB fencing generation.
-    const isFencingMatch = docRow
-      ? recoveryResult &&
-        recoveryResult.fencingToken !== undefined &&
-        !isNaN(recoveryResult.fencingToken) &&
-        recoveryResult.fencingToken === dbFencingToken &&
-        recoveryResult.data.length > 0
-      : recoveryResult &&
-        recoveryResult.fencingToken !== undefined &&
-        !isNaN(recoveryResult.fencingToken) &&
-        recoveryResult.fencingToken >= dbFencingToken &&
-        recoveryResult.data.length > 0;
-
-    if (isFencingMatch && recoveryResult) {
-      Y.applyUpdate(doc, recoveryResult.data);
+      importPlaintext(doc, history.content_text ?? '');
       return true;
     }
+    if (!history && !key) throw new Error('Missing legacy version reference');
+    const bytes = await loadVersionSnapshot(documentId, version, history?.snapshot_key ?? key);
+    if (!bytes?.length) throw new Error('Missing numbered recovery snapshot');
+    Y.applyUpdate(doc, bytes);
+    return true;
+  }
 
-    if (
-      recoveryResult &&
-      docRow &&
-      recoveryResult.fencingToken !== undefined &&
-      recoveryResult.fencingToken > dbFencingToken
-    ) {
-      console.warn(
-        `[collab-server] Rejecting uncommitted/aborted recovery snapshot for ${documentId}: recovery token ${recoveryResult.fencingToken} > authoritative DB token ${dbFencingToken}`
-      );
+  const legacy = await loadRecoverySnapshotWithMetadata(documentId);
+  if (legacy) {
+    if (legacy.fencingToken !== Number(row.fencing_token) ||
+        (key && key !== documentId + '/latest.yjs' && key !== 'snapshots/' + documentId + '/latest.yjs')) {
+      throw new Error('Ambiguous legacy recovery snapshot');
     }
+    Y.applyUpdate(doc, legacy.data);
+    if (extractSearchableText(doc) !== row.content_text) {
+      throw new Error('Ambiguous legacy recovery plaintext');
+    }
+    return true;
+  }
+  if (key) throw new Error('Missing legacy recovery snapshot');
+  if (row.content_text) {
+    importPlaintext(doc, row.content_text);
+    return true;
+  }
+  return false;
+}
 
-    // 4. Fallback to DB-authoritative version snapshot using snapshot_version
-    if (dbSnapshotVersion > 0) {
-      const versionBytes = await loadVersionSnapshot(documentId, dbSnapshotVersion).catch((err: any) => {
-        const isNotFound =
-          err.name === 'NoSuchKey' ||
-          err.name === 'NotFound' ||
-          err.code === 'NoSuchKey' ||
-          err.$metadata?.httpStatusCode === 404;
-        if (isNotFound) return null;
-        throw err;
-      });
+interface History {
+  finalDisconnect?: boolean;
+  authorize?: VersionGuard;
+  trigger: VersionTrigger;
+  actor?: string;
+  workspaceId?: string;
+  restoredFrom?: number;
+  title?: string;
+  operationId?: string;
+}
 
-      if (versionBytes && versionBytes.length > 0) {
-        Y.applyUpdate(doc, versionBytes);
-        return true;
+// Called under the document lease. A replay must not apply old bytes to an
+// already newer room or acknowledge newer edits against the earlier commit.
+export async function priorOperation(id: string, history: History) {
+  const operationId = history.operationId;
+  if (!operationId) return;
+  return withSystemContext(async db => {
+    const newVersion = await db.selectFrom('document_versions').where('document_id', '=', id)
+      .where('operation_id', '=', operationId).selectAll().executeTakeFirst();
+    if (!newVersion) return;
+    const document = await db.selectFrom('documents').where('id', '=', id)
+      .selectAll().executeTakeFirstOrThrow();
+    if (newVersion.trigger !== history.trigger || newVersion.created_by !== (history.actor ?? document.created_by) ||
+        (history.workspaceId && history.workspaceId !== document.workspace_id) || document.is_archived) {
+      throw new Error('Conflicting snapshot operation');
+    }
+    if (history.restoredFrom) {
+      const event = await db.selectFrom('audit_events').where('resource_id', '=', id)
+        .where('action', '=', 'document.version.restored')
+        .where(sql<boolean>`metadata->>'operationId' = ${newVersion.operation_id}`)
+        .select('metadata').executeTakeFirst();
+      if (event?.metadata.restoredVersionNumber !== history.restoredFrom) {
+        throw new Error('Conflicting restore operation');
       }
     }
+    await history.authorize?.(db);
+    return { document, newVersion };
+  });
+}
 
-    return false;
-  } catch (err: any) {
-    console.error(`[collab-server] Failed to load snapshot for document ${documentId}:`, err);
-    throw err;
+function maxVersion(db: Kysely<Database>, id: string) {
+  return db.selectFrom('document_versions').where('document_id', '=', id)
+    .select(sql<string | number>`COALESCE(MAX(version_number), 0)`.as('max_ver')).executeTakeFirst()
+    .then(row => Number(row?.max_ver ?? 0));
+}
+
+// Capture bytes and text before yielding. The room may receive more edits during storage I/O.
+export async function publishSnapshot(
+  id: string, doc: Y.Doc, lock: LockContext, history?: History,
+  token = lock.fencingToken, source = doc,
+  edit?: { actor?: string; title?: string; authorize?: (db: Kysely<Database>) => Promise<void> },
+) {
+  const bytes = Y.encodeStateAsUpdate(doc);
+  const content = extractSearchableText(doc);
+  const expected = generations.get(source);
+  lock.assertLockValid();
+  await lock.verifyOwnership();
+  const before = await readMetadata(id);
+  if (!before || (history?.workspaceId && before.workspace_id !== history.workspaceId)) {
+    throw new Error('Document not found');
+  }
+  // Revocation closes the last editor even when archive just committed.
+  // Save previously admitted state without adding history to the archive.
+  if (before.is_archived && history?.finalDisconnect && history.trigger === 'session_end' && !history.authorize && !history.workspaceId) {
+    edit = { actor: history.actor };
+    history = undefined;
+  }
+  if (history && before.is_archived) throw new Error('Cannot create version checkpoint for an archived document');
+  const previous = Number(before.recovery_generation ?? 0);
+  if (Number(before.fencing_token) > token || (expected !== undefined && expected !== previous)) {
+    throw new StaleFencingTokenError('Stale snapshot writer or recovery generation');
+  }
+  const last = history || !previous ? await withSystemContext(db => maxVersion(db, id)) : 0;
+  const generation = (previous || Math.max(last, Number(before.snapshot_version ?? 0))) + 1;
+  if (!Number.isSafeInteger(generation)) throw new Error('Recovery generation out of range');
+  const operationId = history?.operationId ?? randomUUID();
+  const next = last + 1;
+  await history?.authorize?.();
+  const versionKey = history ? await saveVersionSnapshot(id, next, bytes, true) : null;
+  lock.assertLockValid();
+  const key = await saveRecoverySnapshot(id, bytes, token, true);
+  await lock.verifyOwnership();
+
+  const result = await withSystemContext(async db => {
+    const current = await db.selectFrom('documents').where('id', '=', id)
+      .select(['restore_epoch', 'fencing_token', 'recovery_generation', 'workspace_id', 'title', 'is_archived', 'content_text'])
+      .forUpdate().executeTakeFirst();
+    if (!current || Number(current.fencing_token) > token ||
+        Number(current.recovery_generation ?? 0) !== previous) {
+      throw new StaleFencingTokenError('Stale snapshot publication');
+    }
+    if (current.content_text !== before.content_text) throw new Error('Concurrent plaintext update');
+    if (history && current.is_archived) throw new Error('Cannot create version checkpoint for an archived document');
+    if (history && await maxVersion(db, id) !== last) throw new Error('Version divergence detected during publication');
+    await history?.authorize?.(db);
+    await edit?.authorize?.(db);
+    await publicationGuards.get(source)?.(Number(current.restore_epoch));
+    lock.assertLockValid();
+    const document = await db.updateTable('documents').set({
+      ...(history?.trigger === 'restore' ? { restore_epoch: sql<number>`restore_epoch + 1` } : {}),
+      snapshot_key: key, recovery_generation: generation, content_text: content,
+      fencing_token: token, updated_at: new Date(),
+      ...(history ? { snapshot_version: next } : {}),
+      ...(edit?.title ? { title: edit.title } : {}),
+      ...(history?.title ? { title: history.title } : {}),
+    }).where('id', '=', id).where('fencing_token', '<=', token).returningAll().executeTakeFirst();
+    if (!document) throw new StaleFencingTokenError('Stale snapshot publication');
+    if (!history) {
+      await emitAuditEvent(db, {
+        workspaceId: current.workspace_id, actorId: edit?.actor ?? null,
+        action: 'document.updated', resourceType: 'document', resourceId: id,
+        metadata: { generation, titleUpdated: edit?.title !== undefined, contentUpdated: true },
+      });
+      lock.assertLockValid();
+      return { document, newVersion: undefined };
+    }
+    const actor = history.actor ?? before.created_by;
+    const newVersion = await db.insertInto('document_versions').values({
+      document_id: id, version_number: next, snapshot_key: versionKey, operation_id: operationId,
+      title: history.title ?? current.title, content_text: content, created_by: actor,
+      trigger: history.trigger, fencing_token: token,
+    }).returningAll().executeTakeFirstOrThrow();
+    await emitAuditEvent(db, {
+      workspaceId: current.workspace_id, actorId: actor, resourceId: id, resourceType: 'document',
+      action: history.restoredFrom ? 'document.version.restored' : 'document.version.created',
+      metadata: history.restoredFrom
+        ? { operationId: newVersion.operation_id, restoredVersionNumber: history.restoredFrom, newVersionNumber: next }
+        : { operationId: newVersion.operation_id, version_number: next, trigger: history.trigger },
+    });
+    lock.assertLockValid();
+    return { document, newVersion };
+  });
+  generations.set(source, generation);
+  // Queue availability must not delay a durable acknowledgement.
+  void enqueueIndex(id, generation, before.workspace_id);
+  return result;
+}
+
+async function enqueueIndex(documentId: string, version: number, workspaceId: string) {
+  try {
+    await getPgBoss().send(QUEUE_INDEX_DOCUMENT, { documentId, version, workspaceId });
+  } catch {
+    console.warn('[collab-server] Index enqueue failed', documentId, version);
   }
 }
 
-const isLockContext = (val: any): val is LockContext =>
-  val !== undefined && val !== null && typeof val === 'object' && typeof val.assertLockValid === 'function';
+async function persist(id: string, doc: Y.Doc, context?: LockContext | number, history?: History) {
+  if (typeof context === 'object') {
+    if (history && await priorOperation(id, history)) return;
+    await publishSnapshot(id, doc, context, history);
+    return;
+  }
+  const row = await readMetadata(id);
+  await withDistributedLock(`document:${id}`, async lock => {
+    if (history && await priorOperation(id, history)) return;
+    await publishSnapshot(id, doc, lock, history, context ?? lock.fencingToken);
+  }, { minFencingToken: Number(row?.fencing_token ?? 0) });
+}
 
 export async function persistRecoverySnapshot(
-  documentId: string,
-  doc: Y.Doc,
-  fencingTokenOrLockContext?: number | LockContext,
-  lockContextParam?: LockContext
+  id: string, doc: Y.Doc, context?: number | LockContext, lock?: LockContext, actor?: string
 ): Promise<void> {
-  const lockContext = isLockContext(fencingTokenOrLockContext)
-    ? fencingTokenOrLockContext
-    : isLockContext(lockContextParam)
-    ? lockContextParam
-    : undefined;
-
-  const rawToken = typeof fencingTokenOrLockContext === 'number'
-    ? fencingTokenOrLockContext
-    : lockContext?.fencingToken;
-
-  if (lockContext) {
-    return await executeRecoverySnapshotPersistence(documentId, doc, lockContext.fencingToken ?? rawToken, lockContext);
-  } else {
-    // Standalone caller without existing lock: acquire document lock
-    return await withDistributedLock(`document:${documentId}`, async (acquiredCtx) => {
-      const effectiveToken = rawToken !== undefined ? rawToken : acquiredCtx?.fencingToken;
-      return await executeRecoverySnapshotPersistence(documentId, doc, effectiveToken, acquiredCtx);
-    });
+  const lease = lock ?? context;
+  if (typeof lease === 'object' && actor) {
+    await publishSnapshot(id, doc, lease, undefined, lease.fencingToken, doc, { actor });
+    return;
   }
-}
-
-async function executeRecoverySnapshotPersistence(
-  documentId: string,
-  doc: Y.Doc,
-  fencingToken?: number,
-  lockContext?: LockContext
-): Promise<void> {
-  lockContext?.assertLockValid();
-  await lockContext?.verifyOwnership();
-
-  const snapshotBytes = Y.encodeStateAsUpdate(doc);
-  const contentText = extractSearchableText(doc);
-
-  const updatedDoc = await withSystemContext(async (systemDb) => {
-    lockContext?.assertLockValid();
-    await lockContext?.verifyOwnership();
-
-    // 1. Validate DB fencing token under row lock FIRST!
-    if (fencingToken !== undefined && fencingToken > 0) {
-      const docRow = await systemDb
-        .selectFrom('documents')
-        .where('id', '=', documentId)
-        .select(['fencing_token'])
-        .forUpdate()
-        .executeTakeFirst();
-      if (docRow && Number(docRow.fencing_token || 0) > fencingToken) {
-        throw new StaleFencingTokenError(
-          `Stale recovery snapshot persistence for ${documentId}: token ${fencingToken} < DB token ${docRow.fencing_token}`
-        );
-      }
-    }
-
-    lockContext?.assertLockValid();
-
-    // 2. Save recovery snapshot to MinIO ONLY AFTER PostgreSQL row lock validates fencing token!
-    const key = await saveRecoverySnapshot(documentId, snapshotBytes, fencingToken);
-
-    lockContext?.assertLockValid();
-    await lockContext?.verifyOwnership();
-
-    const updatedDoc = await systemDb
-      .updateTable('documents')
-      .set({
-        snapshot_key: key,
-        content_text: contentText,
-        ...(fencingToken !== undefined && fencingToken > 0 ? { fencing_token: fencingToken } : {}),
-        updated_at: new Date(),
-      })
-      .where('id', '=', documentId)
-      .where((eb) => {
-        if (fencingToken !== undefined && fencingToken > 0) {
-          return eb('fencing_token', '<=', fencingToken);
-        }
-        return eb.val(true);
-      })
-      .returning(['workspace_id', 'snapshot_version'])
-      .executeTakeFirst();
-
-    if (!updatedDoc) {
-      throw new StaleFencingTokenError(
-        `Stale recovery snapshot persistence for ${documentId}: fencing token ${fencingToken} superseded in DB`
-      );
-    }
-
-    return updatedDoc;
-  });
-
-  if (updatedDoc) {
-    try {
-      const boss = getPgBoss();
-      await boss.send(QUEUE_INDEX_DOCUMENT, {
-        documentId,
-        version: updatedDoc.snapshot_version,
-        workspaceId: updatedDoc.workspace_id,
-      });
-    } catch {
-      // Job queue send errors handled gracefully
-    }
-  }
+  await persist(id, doc, lease);
 }
 
 export async function createVersionCheckpointOnSessionEnd(
-  documentId: string,
-  doc: Y.Doc,
-  actorUserId?: string,
-  lockContextOrToken?: LockContext | number
+  id: string, doc: Y.Doc, actor?: string, context?: LockContext | number, operationId?: string
 ): Promise<void> {
-  const isLockContext =
-    lockContextOrToken !== undefined &&
-    typeof lockContextOrToken === 'object' &&
-    typeof (lockContextOrToken as any).assertLockValid === 'function';
-
-  if (isLockContext) {
-    const lockContext = lockContextOrToken as LockContext;
-    return await executeSessionEndCheckpoint(documentId, doc, actorUserId, lockContext.fencingToken, lockContext);
-  } else {
-    const rawToken = typeof lockContextOrToken === 'number' ? lockContextOrToken : undefined;
-    return await withDistributedLock(`document:${documentId}`, async (lockContext) => {
-      const effectiveToken = rawToken !== undefined ? rawToken : lockContext?.fencingToken;
-      return await executeSessionEndCheckpoint(documentId, doc, actorUserId, effectiveToken, lockContext);
-    });
-  }
-}
-
-async function executeSessionEndCheckpoint(
-  documentId: string,
-  doc: Y.Doc,
-  actorUserId?: string,
-  fencingToken?: number,
-  lockContext?: LockContext
-): Promise<void> {
-  lockContext?.assertLockValid();
-  await lockContext?.verifyOwnership();
-
-  const snapshotBytes = Y.encodeStateAsUpdate(doc);
-  const contentText = extractSearchableText(doc);
-
-  const checkpointData = await withSystemContext(async (systemDb) => {
-    lockContext?.assertLockValid();
-    const docRow = await systemDb
-      .selectFrom('documents')
-      .where('id', '=', documentId)
-      .select(['workspace_id', 'title', 'created_by', 'fencing_token'])
-      .forUpdate()
-      .executeTakeFirst();
-
-    if (!docRow) return null;
-
-    if (
-      fencingToken !== undefined &&
-      fencingToken > 0 &&
-      Number(docRow.fencing_token || 0) > fencingToken
-    ) {
-      throw new StaleFencingTokenError(
-        `Stale version checkpoint for ${documentId}: token ${fencingToken} < DB token ${docRow.fencing_token}`
-      );
-    }
-
-    const maxRes = await systemDb
-      .selectFrom('document_versions')
-      .where('document_id', '=', documentId)
-      .select(sql<string | number>`COALESCE(MAX(version_number), 0)`.as('max_ver'))
-      .executeTakeFirst();
-
-    const nextVersion = Number(maxRes?.max_ver || 0) + 1;
-
-    return {
-      workspaceId: docRow.workspace_id,
-      title: docRow.title,
-      createdBy: actorUserId || docRow.created_by,
-      nextVersion,
-    };
-  });
-
-  if (!checkpointData) return;
-
-  lockContext?.assertLockValid();
-  await lockContext?.verifyOwnership();
-
-  const versionKey = await saveVersionSnapshot(
-    documentId,
-    checkpointData.nextVersion,
-    snapshotBytes
-  );
-
-  lockContext?.assertLockValid();
-  await lockContext?.verifyOwnership();
-
-  await withSystemContext(async (systemDb) => {
-    lockContext?.assertLockValid();
-    let docQuery = systemDb
-      .selectFrom('documents')
-      .where('id', '=', documentId)
-      .select(['fencing_token']);
-    if (typeof (docQuery as any).forUpdate === 'function') {
-      docQuery = (docQuery as any).forUpdate();
-    }
-    const docRow = await docQuery.executeTakeFirst();
-
-    if (
-      fencingToken !== undefined &&
-      fencingToken > 0 &&
-      docRow &&
-      Number(docRow.fencing_token || 0) > fencingToken
-    ) {
-      throw new StaleFencingTokenError(
-        `Stale checkpoint commit for ${documentId}: token ${fencingToken} < DB token ${docRow.fencing_token}`
-      );
-    }
-
-    // Blocker 2: Verify version number allocation has not diverged under concurrent checkpoints
-    const maxResCheck = await systemDb
-      .selectFrom('document_versions')
-      .where('document_id', '=', documentId)
-      .select(sql<string | number>`COALESCE(MAX(version_number), 0)`.as('max_ver'))
-      .executeTakeFirst();
-    const curMax = Number(maxResCheck?.max_ver || 0);
-    if (curMax + 1 !== checkpointData.nextVersion) {
-      throw new Error(
-        `Version divergence detected for document ${documentId}: allocated version ${checkpointData.nextVersion} but DB max version is ${curMax}`
-      );
-    }
-
-    const updatedDoc = await systemDb
-      .updateTable('documents')
-      .set({
-        snapshot_version: checkpointData.nextVersion,
-        snapshot_key: versionKey,
-        content_text: contentText,
-        ...(fencingToken !== undefined && fencingToken > 0 ? { fencing_token: fencingToken } : {}),
-        updated_at: new Date(),
-      })
-      .where('id', '=', documentId)
-      .where((eb) => {
-        if (fencingToken !== undefined && fencingToken > 0) {
-          return eb('fencing_token', '<=', fencingToken);
-        }
-        return eb.val(true);
-      })
-      .returning(['id'])
-      .executeTakeFirst();
-
-    if (!updatedDoc) {
-      throw new StaleFencingTokenError(
-        `Stale checkpoint commit for ${documentId}: fencing token ${fencingToken} superseded in DB`
-      );
-    }
-
-    await systemDb
-      .insertInto('document_versions')
-      .values({
-        document_id: documentId,
-        version_number: checkpointData.nextVersion,
-        snapshot_key: versionKey,
-        title: checkpointData.title,
-        content_text: contentText,
-        created_by: checkpointData.createdBy,
-        trigger: 'session_end',
-        ...(fencingToken !== undefined && fencingToken > 0 ? { fencing_token: fencingToken } : {}),
-      })
-      .execute();
-
-    await systemDb
-      .insertInto('audit_events')
-      .values({
-        workspace_id: checkpointData.workspaceId,
-        actor_id: checkpointData.createdBy,
-        action: 'document.version.created',
-        resource_type: 'document',
-        resource_id: documentId,
-        metadata: JSON.stringify({
-          version_number: checkpointData.nextVersion,
-          trigger: 'session_end',
-        }),
-        ip_address: null,
-        user_agent: null,
-      })
-      .execute();
-  });
-
-  try {
-    const boss = getPgBoss();
-    await boss.send(QUEUE_INDEX_DOCUMENT, {
-      documentId,
-      version: checkpointData.nextVersion,
-      workspaceId: checkpointData.workspaceId,
-    });
-  } catch {
-    // Job queue send errors handled gracefully
-  }
+  await persist(id, doc, context, { trigger: 'session_end', actor, operationId, finalDisconnect: true });
 }

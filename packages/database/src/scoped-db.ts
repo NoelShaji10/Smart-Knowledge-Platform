@@ -13,11 +13,13 @@ export interface ScopedDb {
 
   /** The user ID this scoped DB is bound to. */
   readonly userId: string;
+  readonly auditContext?: { ipAddress?: string; userAgent?: string };
 }
 
-export function createScopedDb(userId: string): ScopedDb {
+export function createScopedDb(userId: string, auditContext?: ScopedDb['auditContext']): ScopedDb {
   return {
     userId,
+    auditContext,
     execute: <T>(fn: (db: Kysely<Database> | Transaction<Database>) => Promise<T>): Promise<T> => {
       return withUserContext(userId, fn);
     },

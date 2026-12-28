@@ -2,6 +2,7 @@
 
 import React, { createContext, useContext, useState, useCallback, useEffect, useRef } from 'react';
 import { api, Workspace, ApiError } from '@/lib/api';
+import { onInvalidate, reconcileMemberships, activeAccount } from '@/lib/read-cache';
 import { useAuth } from '@/contexts/AuthContext';
 
 interface WorkspaceContextType {
@@ -29,6 +30,18 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const loadRequestIdRef = useRef<number>(0);
   const refreshRequestIdRef = useRef<number>(0);
 
+  useEffect(() => onInvalidate(scope => {
+    if (scope.document || scope.account !== user?.id) return;
+    const id = scope.workspace;
+    if (!id || id === activeWorkspace?.id) {
+      loadRequestIdRef.current++;
+      setActiveWorkspace(null);
+      setUserRole(null);
+      setLoading(false);
+    }
+    setWorkspaces(previous => id ? previous.filter(ws => ws.id !== id) : []);
+  }), [user?.id, activeWorkspace?.id]);
+
   const refreshWorkspaces = useCallback(async (): Promise<Workspace[]> => {
     const currentRefreshId = ++refreshRequestIdRef.current;
     setLoading(true);
@@ -38,6 +51,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       if (currentRefreshId !== refreshRequestIdRef.current) {
         return [];
       }
+      const account = activeAccount();
+      if (account) reconcileMemberships(account, res.workspaces.map(ws => ws.id));
       setWorkspaces(res.workspaces);
       return res.workspaces;
     } catch (err) {
@@ -186,4 +201,3 @@ export function useWorkspace() {
 export function useWorkspaceOptional() {
   return useContext(WorkspaceContext) || null;
 }
-

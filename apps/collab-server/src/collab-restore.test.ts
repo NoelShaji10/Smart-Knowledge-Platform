@@ -1,3 +1,4 @@
+import * as authority from './version-authority';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as Y from 'yjs';
 import * as encoding from 'lib0/encoding';
@@ -25,7 +26,7 @@ import * as storage from '@knowledge/storage';
 import * as snapshotService from './snapshot-service';
 import * as database from '@knowledge/database';
 import request from 'supertest';
-import { createCollabServer, verifyUserCanEditDocument } from './server';
+import { createCollabServer } from './server';
 import { getEnv } from '@knowledge/config';
 import * as redisModule from '@knowledge/redis';
 
@@ -62,6 +63,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
   let userExists = true;
   let docExists = true;
   let docArchived = false;
+  let initialText = '';
   let memberRole: 'owner' | 'admin' | 'editor' | 'viewer' | null = 'editor';
   let overrideRole: 'editor' | 'viewer' | 'none' | null = null;
 
@@ -69,10 +71,16 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
     clearAllRooms();
     storageSnapshots.clear();
     storageVersions.clear();
+    const first = new Y.Doc();
+    first.getText('default').insert(0, 'First Version Content');
+    storageVersions.set(`${docId}:1`, Y.encodeStateAsUpdate(first));
+    first.destroy();
+    const committed: Record<string, unknown> = {};
 
     userExists = true;
     docExists = true;
     docArchived = false;
+    initialText = '';
     memberRole = 'editor';
     overrideRole = null;
 
@@ -105,6 +113,11 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
       const bytes = Y.encodeStateAsUpdate(doc);
       storageSnapshots.set(dId, bytes);
       await storage.saveRecoverySnapshot(dId, bytes);
+    });
+
+    vi.spyOn(authority, 'assertVersionActor').mockImplementation(async () => {
+      if (!userExists) throw new authority.VersionDenied(401);
+      if (docArchived || memberRole === 'viewer') throw new authority.VersionDenied();
     });
 
     // Mock database interactions
@@ -163,7 +176,8 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
                 }
                 if (table === 'documents') {
                   return docExists
-                    ? { workspace_id: workspaceId, fencing_token: 0, is_archived: docArchived ? 1 : 0 }
+                    ? { workspace_id: workspaceId, fencing_token: 0, is_archived: docArchived ? 1 : 0,
+                        content_text: initialText, ...committed }
                     : null;
                 }
                 if (table === 'document_versions') {
@@ -209,7 +223,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
               where: () => updateBuilder,
               returningAll: () => ({
                 executeTakeFirstOrThrow: async () => res,
-                executeTakeFirst: async () => res,
+                executeTakeFirst: async () => Object.assign(committed, res),
               }),
               returning: () => ({
                 executeTakeFirstOrThrow: async () => res,
@@ -487,12 +501,12 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
   });
 
   describe('Internal Restore Endpoint & Security', () => {
-    const { server } = createCollabServer();
+    const { internalServer: server } = createCollabServer();
 
     it('rejects internal restore without service key (401)', async () => {
       const res = await request(server)
         .post(`/internal/documents/${docId}/restore`)
-        .send({ versionNumber: 1, userId });
+        .send({ workspaceId, versionNumber: 1, userId });
 
       expect(res.status).toBe(401);
       expect(res.body.error).toBe('Unauthorized internal service request');
@@ -502,7 +516,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
       const res = await request(server)
         .post(`/internal/documents/${docId}/restore`)
         .set('x-internal-key', 'wrong-key')
-        .send({ versionNumber: 1, userId });
+        .send({ workspaceId, versionNumber: 1, userId });
 
       expect(res.status).toBe(401);
       expect(res.body.error).toBe('Unauthorized internal service request');
@@ -513,7 +527,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
       const res = await request(server)
         .post(`/internal/documents/${docId}/restore`)
         .set('x-internal-key', getEnv().INTERNAL_SERVICE_KEY)
-        .send({ versionNumber: 1, userId });
+        .send({ workspaceId, versionNumber: 1, userId });
 
       expect(res.status).toBe(403);
     });
@@ -523,7 +537,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
       const res = await request(server)
         .post(`/internal/documents/${docId}/restore`)
         .set('x-internal-key', getEnv().INTERNAL_SERVICE_KEY)
-        .send({ versionNumber: 1, userId });
+        .send({ workspaceId, versionNumber: 1, userId });
 
       expect(res.status).toBe(403);
     });
@@ -533,7 +547,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
       const res = await request(server)
         .post(`/internal/documents/${docId}/restore`)
         .set('x-internal-key', getEnv().INTERNAL_SERVICE_KEY)
-        .send({ versionNumber: 1, userId });
+        .send({ workspaceId, versionNumber: 1, userId });
 
       expect(res.status).toBe(401);
     });
@@ -543,7 +557,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
       const res = await request(server)
         .post(`/internal/documents/${docId}/restore`)
         .set('x-internal-key', getEnv().INTERNAL_SERVICE_KEY)
-        .send({ versionNumber: 1, userId });
+        .send({ workspaceId, versionNumber: 1, userId });
 
       expect(res.status).toBe(200);
       expect(res.body.document).toBeDefined();
@@ -567,7 +581,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
       const res = await request(server)
         .post(`/internal/documents/${docId}/restore`)
         .set('x-internal-key', getEnv().INTERNAL_SERVICE_KEY)
-        .send({ versionNumber: 1, userId });
+        .send({ workspaceId, versionNumber: 1, userId });
 
       expect(res.status).toBe(200);
       expect(res.body.document).toBeDefined();
@@ -585,6 +599,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
       pStale.insert(0, [new Y.XmlText('Stale Pre-Restore State')]);
       staleFrag.insert(0, [pStale]);
       storageSnapshots.set(docId, Y.encodeStateAsUpdate(staleDoc));
+      initialText = 'Stale Pre-Restore State';
 
       // 2. Seed restored version in storage
       const restoredDoc = new Y.Doc();
@@ -606,7 +621,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
       const restorePromise = request(server)
         .post(`/internal/documents/${docId}/restore`)
         .set('x-internal-key', getEnv().INTERNAL_SERVICE_KEY)
-        .send({ versionNumber: 1, userId });
+        .send({ workspaceId, versionNumber: 1, userId });
 
       // 5. In parallel (while restore is still running), a client connects and calls getOrCreateRoom()
       // Because getOrCreateRoom acquires withDocumentLock(docId), it MUST wait for restore to complete!
@@ -629,6 +644,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
       clearAllRooms();
 
       let currentMax = 2;
+      const currentPointer: Record<string, unknown> = {};
       vi.spyOn(database, 'withSystemContext').mockImplementation(async (fn: any) => {
         const mockSystemDb = {
           selectFrom: (table: string) => ({
@@ -667,7 +683,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
               select: (_sel: any) => {
                 const selectResult = async () => {
                   if (table === 'users') return { id: val };
-                  if (table === 'documents') return { workspace_id: workspaceId, fencing_token: 0, is_archived: 0 };
+                  if (table === 'documents') return { workspace_id: workspaceId, fencing_token: 0, is_archived: 0, ...currentPointer };
                   if (table === 'document_versions') {
                     return { max_ver: currentMax };
                   }
@@ -714,7 +730,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
                 where: () => updateBuilder,
                 returningAll: () => ({
                   executeTakeFirstOrThrow: async () => res,
-                  executeTakeFirst: async () => res,
+                  executeTakeFirst: async () => Object.assign(currentPointer, res),
                 }),
                 executeTakeFirst: async () => ({ numUpdatedRows: 1n }),
                 execute: async () => {},
@@ -729,12 +745,12 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
       const p1 = request(server)
         .post(`/internal/documents/${docId}/restore`)
         .set('x-internal-key', getEnv().INTERNAL_SERVICE_KEY)
-        .send({ versionNumber: 1, userId });
+        .send({ workspaceId, versionNumber: 1, userId });
 
       const p2 = request(server)
         .post(`/internal/documents/${docId}/restore`)
         .set('x-internal-key', getEnv().INTERNAL_SERVICE_KEY)
-        .send({ versionNumber: 1, userId });
+        .send({ workspaceId, versionNumber: 1, userId });
 
       const [res1, res2] = await Promise.all([p1, p2]);
 
@@ -748,17 +764,16 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
       const redis = redisModule.getRedisClient();
 
       // Hook into saveRecoverySnapshot to delete lock mid-flight
-      const originalSave = storage.saveRecoverySnapshot;
       vi.spyOn(storage, 'saveRecoverySnapshot').mockImplementation(async (dId, data) => {
         // Delete the document lock in Redis while the restore is in-flight
         await redis.del(`lock:document:${dId}`);
-        return originalSave(dId, data);
+        return `snapshots/${dId}/latest.yjs`;
       });
 
       const res = await request(server)
         .post(`/internal/documents/${docId}/restore`)
         .set('x-internal-key', getEnv().INTERNAL_SERVICE_KEY)
-        .send({ versionNumber: 1, userId });
+        .send({ workspaceId, versionNumber: 1, userId });
 
       // Must fail closed with 500 Lock ownership lost error
       expect(res.status).toBe(500);
@@ -850,7 +865,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
       const res = await request(server)
         .post(`/internal/documents/${docId}/restore`)
         .set('x-internal-key', getEnv().INTERNAL_SERVICE_KEY)
-        .send({ versionNumber: 1, userId });
+        .send({ workspaceId, versionNumber: 1, userId });
 
       expect(res.status).toBe(500);
       expect(res.body.error).toContain('Lock ownership lost');
@@ -884,7 +899,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
       const p1 = request(server)
         .post(`/internal/documents/${docId}/restore`)
         .set('x-internal-key', getEnv().INTERNAL_SERVICE_KEY)
-        .send({ versionNumber: 1, userId });
+        .send({ workspaceId, versionNumber: 1, userId });
 
       // Second restore: launched concurrently with p1
       const p2 = (async () => {
@@ -892,7 +907,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
         return await request(server)
           .post(`/internal/documents/${docId}/restore`)
           .set('x-internal-key', getEnv().INTERNAL_SERVICE_KEY)
-          .send({ versionNumber: 1, userId });
+          .send({ workspaceId, versionNumber: 1, userId });
       })();
 
       const [res1, res2] = await Promise.all([p1, p2]);
@@ -954,30 +969,6 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
     it('CONCERN-2 regression: fails closed when historical snapshot_key exists but snapshot is missing in MinIO', async () => {
       vi.spyOn(storage, 'loadVersionSnapshot').mockResolvedValue(null);
 
-      vi.spyOn(database, 'withSystemContext').mockImplementation(async (fn: any) => {
-        const mockSystemDb: any = {
-          selectFrom: (table: string) => ({
-            where: () => ({
-              where: () => ({
-                selectAll: () => ({
-                  executeTakeFirst: async () => ({
-                    id: 'ver-missing-snapshot',
-                    document_id: docId,
-                    version_number: 1,
-                    snapshot_key: `versions/${docId}/1.yjs`, // snapshot_key is recorded
-                    title: 'Version with Missing Snapshot',
-                    content_text: '', // Empty text
-                    created_by: userId,
-                    trigger: 'manual',
-                  }),
-                }),
-              }),
-            }),
-          }),
-        };
-        return await fn(mockSystemDb);
-      });
-
       // Restore must throw and NOT restore an empty document!
       await expect(restoreDocument(docId, 1, userId)).rejects.toThrow(
         /Historical version snapshot is missing or unavailable/
@@ -990,7 +981,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
       const res = await request(server)
         .post(`/internal/documents/${docId}/restore`)
         .set('x-internal-key', getEnv().INTERNAL_SERVICE_KEY)
-        .send({ versionNumber: 1, userId, padding: hugeString });
+        .send({ workspaceId, versionNumber: 1, userId, padding: hugeString });
 
       expect(res.status).toBe(413);
       expect(res.body.error).toBe('Payload Too Large');

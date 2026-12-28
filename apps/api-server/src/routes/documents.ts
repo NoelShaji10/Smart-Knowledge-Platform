@@ -1,3 +1,4 @@
+import { notifyAccessChange } from '@knowledge/redis';
 import { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { DocumentRole } from '@knowledge/types';
@@ -5,7 +6,6 @@ import { authMiddleware } from '../middleware/auth';
 import { rlsMiddleware } from '../middleware/rls';
 import { requireWorkspace } from '../middleware/require-workspace';
 import { requireDocumentAccess } from '../middleware/require-document-access';
-import { emitAuditEvent } from '../lib/audit';
 import {
   createDocument,
   getDocumentById,
@@ -100,19 +100,6 @@ documentRouter.post(
         createdBy: req.user!.userId,
       });
 
-      await req.db!.execute(async (trx) => {
-        await emitAuditEvent(trx, {
-          workspaceId,
-          actorId: req.user!.userId,
-          action: 'document.created',
-          resourceType: 'document',
-          resourceId: document.id,
-          metadata: { title: document.title, parentId: document.parent_id },
-          ipAddress: req.ip,
-          userAgent: req.get('user-agent'),
-        });
-      });
-
       res.status(201).json({ document });
     } catch (err) {
       next(err);
@@ -159,23 +146,8 @@ documentRouter.patch(
       const documentId = req.params.documentId;
       const updates = updateDocumentSchema.parse(req.body);
 
-      const document = await updateDocument(req.db!, workspaceId, documentId, updates);
-
-      await req.db!.execute(async (trx) => {
-        await emitAuditEvent(trx, {
-          workspaceId,
-          actorId: req.user!.userId,
-          action: 'document.updated',
-          resourceType: 'document',
-          resourceId: document.id,
-          metadata: {
-            titleUpdated: updates.title !== undefined,
-            contentUpdated: updates.contentText !== undefined,
-          },
-          ipAddress: req.ip,
-          userAgent: req.get('user-agent'),
-        });
-      });
+      const document = await updateDocument(req.db!, workspaceId, documentId, updates,
+        req.header('X-Edit-Session'));
 
       res.json({ document });
     } catch (err) {
@@ -197,19 +169,6 @@ documentRouter.post(
 
       const document = await moveDocument(req.db!, workspaceId, documentId, parentId);
 
-      await req.db!.execute(async (trx) => {
-        await emitAuditEvent(trx, {
-          workspaceId,
-          actorId: req.user!.userId,
-          action: 'document.moved',
-          resourceType: 'document',
-          resourceId: document.id,
-          metadata: { newParentId: parentId },
-          ipAddress: req.ip,
-          userAgent: req.get('user-agent'),
-        });
-      });
-
       res.json({ document });
     } catch (err) {
       next(err);
@@ -228,18 +187,7 @@ documentRouter.post(
       const documentId = req.params.documentId;
 
       const document = await archiveDocument(req.db!, workspaceId, documentId);
-
-      await req.db!.execute(async (trx) => {
-        await emitAuditEvent(trx, {
-          workspaceId,
-          actorId: req.user!.userId,
-          action: 'document.archived',
-          resourceType: 'document',
-          resourceId: document.id,
-          ipAddress: req.ip,
-          userAgent: req.get('user-agent'),
-        });
-      });
+      notifyAccessChange(workspaceId);
 
       res.json({ document });
     } catch (err) {
@@ -259,18 +207,7 @@ documentRouter.post(
       const documentId = req.params.documentId;
 
       const document = await restoreDocument(req.db!, workspaceId, documentId);
-
-      await req.db!.execute(async (trx) => {
-        await emitAuditEvent(trx, {
-          workspaceId,
-          actorId: req.user!.userId,
-          action: 'document.restored',
-          resourceType: 'document',
-          resourceId: document.id,
-          ipAddress: req.ip,
-          userAgent: req.get('user-agent'),
-        });
-      });
+      notifyAccessChange(workspaceId);
 
       res.json({ document });
     } catch (err) {
@@ -283,7 +220,7 @@ documentRouter.post(
 documentRouter.get(
   '/api/v1/workspaces/:workspaceId/documents/:documentId/permissions',
   requireWorkspace('viewer'),
-  requireDocumentAccess('read'),
+  requireDocumentAccess('manage_permissions'),
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const workspaceId = req.params.workspaceId;
@@ -323,19 +260,7 @@ documentRouter.put(
         role as DocumentRole,
         req.user!.userId,
       );
-
-      await req.db!.execute(async (trx) => {
-        await emitAuditEvent(trx, {
-          workspaceId,
-          actorId: req.user!.userId,
-          action: 'permission.granted',
-          resourceType: 'document',
-          resourceId: documentId,
-          metadata: { targetUserId, role },
-          ipAddress: req.ip,
-          userAgent: req.get('user-agent'),
-        });
-      });
+      notifyAccessChange(workspaceId);
 
       res.json({ permission });
     } catch (err) {
@@ -362,19 +287,7 @@ documentRouter.delete(
         targetUserId,
         req.user!.userId,
       );
-
-      await req.db!.execute(async (trx) => {
-        await emitAuditEvent(trx, {
-          workspaceId,
-          actorId: req.user!.userId,
-          action: 'permission.revoked',
-          resourceType: 'document',
-          resourceId: documentId,
-          metadata: { targetUserId },
-          ipAddress: req.ip,
-          userAgent: req.get('user-agent'),
-        });
-      });
+      notifyAccessChange(workspaceId);
 
       res.json({ ok: true });
     } catch (err) {
@@ -399,20 +312,8 @@ documentRouter.post(
         documentId,
         req.user!.userId,
         'manual',
+        uuidParamSchema.optional().parse(req.header('Idempotency-Key')),
       );
-
-      await req.db!.execute(async (trx) => {
-        await emitAuditEvent(trx, {
-          workspaceId,
-          actorId: req.user!.userId,
-          action: 'document.version.created',
-          resourceType: 'document',
-          resourceId: documentId,
-          metadata: { versionNumber: version.version_number, trigger: 'manual' },
-          ipAddress: req.ip,
-          userAgent: req.get('user-agent'),
-        });
-      });
 
       res.status(201).json({ version });
     } catch (err) {
@@ -482,23 +383,8 @@ documentRouter.post(
         documentId,
         versionNumber,
         req.user!.userId,
+        uuidParamSchema.optional().parse(req.header('Idempotency-Key')),
       );
-
-      await req.db!.execute(async (trx) => {
-        await emitAuditEvent(trx, {
-          workspaceId,
-          actorId: req.user!.userId,
-          action: 'document.version.restored',
-          resourceType: 'document',
-          resourceId: documentId,
-          metadata: {
-            restoredVersionNumber: versionNumber,
-            newVersionNumber: result.newVersion.version_number,
-          },
-          ipAddress: req.ip,
-          userAgent: req.get('user-agent'),
-        });
-      });
 
       res.json(result);
     } catch (err) {

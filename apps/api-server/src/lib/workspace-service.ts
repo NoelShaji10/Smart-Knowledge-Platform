@@ -1,3 +1,4 @@
+import { emitAuditEvent } from './audit';
 import crypto from 'crypto';
 import { Kysely } from 'kysely';
 import { Database, ScopedDb, withSystemContext } from '@knowledge/database';
@@ -42,6 +43,11 @@ export async function createWorkspace(
       })
       .execute();
 
+    await emitAuditEvent(systemDb, {
+      ...('userId' in db ? db.auditContext : {}), workspaceId, actorId: userId,
+      action: 'workspace.created', resourceType: 'workspace', resourceId: workspaceId,
+      metadata: { name: workspace.name, slug: workspace.slug },
+    });
     return workspace;
   });
 }
@@ -86,18 +92,32 @@ export async function updateWorkspace(
     if (updates.name) setValues.name = updates.name.trim();
     if (updates.settings) setValues.settings = JSON.stringify(updates.settings);
 
-    return db
+    const updated = await db
       .updateTable('workspaces')
       .set(setValues)
       .where('id', '=', workspaceId)
       .returning(['id', 'name', 'slug', 'settings', 'updated_at'])
-      .executeTakeFirst();
+      .executeTakeFirstOrThrow();
+    await emitAuditEvent(db, {
+      ...scopedDb.auditContext, workspaceId, actorId: scopedDb.userId,
+      action: 'workspace.settings.updated', resourceType: 'workspace', resourceId: workspaceId,
+      metadata: updates,
+    });
+    return updated;
   });
 }
 
 export async function deleteWorkspace(scopedDb: ScopedDb, workspaceId: string) {
   return scopedDb.execute(async (db) => {
-    await db.deleteFrom('workspaces').where('id', '=', workspaceId).execute();
+    const owner = await db.selectFrom('workspace_members').where('workspace_id', '=', workspaceId)
+      .where('user_id', '=', scopedDb.userId).where('role', '=', 'owner').select('user_id').executeTakeFirst();
+    if (!owner) throw new Error('Workspace owner required');
+    await emitAuditEvent(db, {
+      ...scopedDb.auditContext, workspaceId, actorId: scopedDb.userId,
+      action: 'workspace.deleted', resourceType: 'workspace', resourceId: workspaceId,
+    });
+    const result = await db.deleteFrom('workspaces').where('id', '=', workspaceId).executeTakeFirst();
+    if (!result.numDeletedRows) throw new Error('Workspace not found');
   });
 }
 
@@ -158,6 +178,10 @@ export async function addWorkspaceMember(
       })
       .execute();
 
+    await emitAuditEvent(db, {
+      ...scopedDb.auditContext, workspaceId, actorId: scopedDb.userId, action: 'workspace.member.added',
+      resourceType: 'user', resourceId: user.id, metadata: { email: user.email, role },
+    });
     return { user, role };
   });
 }
@@ -194,13 +218,17 @@ export async function changeWorkspaceMemberRole(
       throw new Error('Only the workspace owner can modify or assign admin memberships');
     }
 
-    await db
+    const changed = await db
       .updateTable('workspace_members')
       .set({ role: newRole })
       .where('workspace_id', '=', workspaceId)
       .where('user_id', '=', targetUserId)
-      .execute();
-
+      .executeTakeFirst();
+    if (!changed.numUpdatedRows) throw new Error('Member update denied');
+    await emitAuditEvent(db, {
+      ...scopedDb.auditContext, workspaceId, actorId: scopedDb.userId, action: 'workspace.member.role_changed',
+      resourceType: 'user', resourceId: targetUserId, metadata: { newRole },
+    });
     return { userId: targetUserId, role: newRole };
   });
 }
@@ -241,10 +269,16 @@ export async function removeWorkspaceMember(
       }
     }
 
-    await db
+    // Capture the actor before a self-removal loses workspace membership.
+    await emitAuditEvent(db, {
+      ...scopedDb.auditContext, workspaceId, actorId: scopedDb.userId, action: 'workspace.member.removed',
+      resourceType: 'user', resourceId: targetUserId,
+    });
+    const removed = await db
       .deleteFrom('workspace_members')
       .where('workspace_id', '=', workspaceId)
       .where('user_id', '=', targetUserId)
-      .execute();
+      .executeTakeFirst();
+    if (!removed.numDeletedRows) throw new Error('Member removal denied');
   });
 }

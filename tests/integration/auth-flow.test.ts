@@ -1,3 +1,4 @@
+import { liveEdit } from './fixtures/live-edit';
 import { describe, it, expect, beforeAll, vi } from 'vitest';
 import request from 'supertest';
 import { createApiApp } from '../../apps/api-server/src/app';
@@ -170,6 +171,7 @@ describe('Auth Flow & Session Persistence Integration Tests', () => {
     const patchRes = await request(app)
       .patch(`/api/v1/workspaces/${createdWorkspaceId}/documents/${createdDocId}`)
       .set('Authorization', `Bearer ${accessToken}`)
+      .set('X-Edit-Session', (await liveEdit(app, accessToken, createdWorkspaceId, createdDocId)).handle)
       .send({ title: 'Updated Persistent Title', contentText: '<p>Updated Rich Text Content</p>' });
 
     expect(patchRes.status).toBe(200);

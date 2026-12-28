@@ -1,8 +1,9 @@
+import { liveEdit } from './fixtures/live-edit';
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import http from 'http';
 import request from 'supertest';
 import { createApiApp } from '../../apps/api-server/src/app';
-import { runMigrations, getSystemDb, createScopedDb } from '@knowledge/database';
+import { runMigrations, getSystemDb, createScopedDb, withSystemContext } from '@knowledge/database';
 import { registerUser, loginUser } from '@knowledge/auth';
 import { ensureBucketsExist } from '@knowledge/storage';
 import * as storage from '@knowledge/storage';
@@ -49,12 +50,12 @@ describe('Document Versioning Integration Tests', () => {
       isDbConnected = true;
 
       // Start isolated Collab Server on TEST_COLLAB_PORT
-      process.env.COLLAB_PORT = String(TEST_COLLAB_PORT);
+      process.env.COLLAB_INTERNAL_URL = `http://127.0.0.1:${TEST_COLLAB_PORT}`;
       const collabApp = createCollabServer();
-      collabServer = collabApp.server;
+      collabServer = collabApp.internalServer;
       collabWss = collabApp.wss;
       await new Promise<void>((resolve) => {
-        collabServer!.listen(TEST_COLLAB_PORT, () => resolve());
+        collabServer!.listen(TEST_COLLAB_PORT, '127.0.0.1', () => resolve());
       });
 
       const sysDb = getSystemDb();
@@ -101,7 +102,8 @@ describe('Document Versioning Integration Tests', () => {
       });
 
       docA1Id = doc.id;
-    } catch {
+    } catch (error) {
+      if (process.env.REQUIRE_DB === '1') throw error;
       isDbConnected = false;
     }
   });
@@ -121,16 +123,33 @@ describe('Document Versioning Integration Tests', () => {
   it('creates manual version checkpoint via API and validates fields', async () => {
     if (!isDbConnected) return;
 
+    const operation = crypto.randomUUID();
     const res = await request(app)
       .post(`/api/v1/workspaces/${workspaceAId}/documents/${docA1Id}/versions`)
+      .set('Idempotency-Key', operation)
       .set('Authorization', `Bearer ${editorToken}`);
 
     expect(res.status).toBe(201);
     expect(res.body.version.version_number).toBe(1);
     expect(res.body.version.title).toBe('Version Test Doc V1');
     expect(res.body.version.content_text).toBe('Content V1');
-    expect(res.body.version.snapshot_key).toBe(`${docA1Id}/1.yjs`);
+    const key = res.body.version.snapshot_key;
+    expect(key).toMatch(new RegExp(`^${docA1Id}/[a-f0-9-]{36}/[a-f0-9]{64}/1[.]yjs$`));
+    const doc = new Y.Doc();
+    Y.applyUpdate(doc, (await storage.loadVersionSnapshot(docA1Id, 1, key))!);
+    expect(doc.getXmlFragment('default').toString()).toBe('<paragraph>Content V1</paragraph>');
+    doc.destroy();
     expect(res.body.version.trigger).toBe('manual');
+    const retry = await request(app)
+      .post(`/api/v1/workspaces/${workspaceAId}/documents/${docA1Id}/versions`)
+      .set('Idempotency-Key', operation)
+      .set('Authorization', `Bearer ${editorToken}`);
+    expect(retry.status).toBe(201);
+    expect(retry.body.version.id).toBe(res.body.version.id);
+    const events = await withSystemContext(db => db.selectFrom('audit_events').selectAll()
+      .where('resource_id', '=', docA1Id).where('action', '=', 'document.version.created').execute());
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ workspace_id: workspaceAId, actor_id: editorId, metadata: { operationId: operation } });
   });
 
   it('lists document versions ordered newest first and retrieves specific version', async () => {
@@ -142,10 +161,12 @@ describe('Document Versioning Integration Tests', () => {
     await request(app)
       .patch(`/api/v1/workspaces/${workspaceAId}/documents/${docA1Id}`)
       .set('Authorization', `Bearer ${editorToken}`)
+      .set('X-Edit-Session', (await liveEdit(app, editorToken, workspaceAId, docA1Id)).handle)
       .send({ title: 'Version Test Doc V2', contentText: 'Content V2' });
 
     const v2 = await createVersionCheckpoint(scopedEditor, workspaceAId, docA1Id, editorId, 'manual');
     expect(v2.version_number).toBe(2);
+    expect(v2.content_text).toBe('Content V2');
 
     // List versions via GET /versions
     const resList = await request(app)
@@ -177,9 +198,10 @@ describe('Document Versioning Integration Tests', () => {
   it('restores historical version, updating document content and creating a new version checkpoint with trigger="restore"', async () => {
     if (!isDbConnected) return;
 
-    // Current state is V2. Restore version 1 via API
+    const operation = crypto.randomUUID();
     const resRestore = await request(app)
       .post(`/api/v1/workspaces/${workspaceAId}/documents/${docA1Id}/versions/1/restore`)
+      .set('Idempotency-Key', operation)
       .set('Authorization', `Bearer ${editorToken}`);
 
     expect(resRestore.status).toBe(200);
@@ -187,6 +209,13 @@ describe('Document Versioning Integration Tests', () => {
     expect(resRestore.body.document.content_text).toBe('Content V1');
     expect(resRestore.body.newVersion.version_number).toBe(3);
     expect(resRestore.body.newVersion.trigger).toBe('restore');
+
+    await request(app).post(`/api/v1/workspaces/${workspaceAId}/documents/${docA1Id}/versions/1/restore`)
+      .set('Idempotency-Key', operation).set('Authorization', `Bearer ${editorToken}`).expect(200);
+    const events = await withSystemContext(db => db.selectFrom('audit_events').selectAll()
+      .where('resource_id', '=', docA1Id).where('action', '=', 'document.version.restored').execute());
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ workspace_id: workspaceAId, actor_id: editorId, metadata: { operationId: operation } });
 
     // Verify history now has 3 versions
     const scopedViewer = createScopedDb(viewerId);
@@ -377,7 +406,7 @@ describe('Document Versioning Integration Tests', () => {
     expect(res.body.newVersion.trigger).toBe('restore');
 
     // Canonical live room CRDT state was restored to V1
-    expect(room.doc.getXmlFragment('default').toString()).toBe('<p>Initial Active State V1</p>');
+    expect(room.doc.getXmlFragment('default').toString()).toBe('<paragraph>Initial Active State V1</paragraph>');
 
     clearAllRooms();
   });
@@ -396,7 +425,7 @@ describe('Document Versioning Integration Tests', () => {
     await createVersionCheckpoint(scopedOwner, workspaceAId, failDoc.id, ownerId, 'manual');
 
     // Temporarily point to a dead port
-    process.env.COLLAB_PORT = '39999';
+    process.env.COLLAB_INTERNAL_URL = 'http://127.0.0.1:39999';
 
     try {
       // Attempting to restore when collab server is unreachable must throw an error, NOT perform room-less restore
@@ -408,7 +437,7 @@ describe('Document Versioning Integration Tests', () => {
       const versions = await listDocumentVersions(scopedOwner, workspaceAId, failDoc.id);
       expect(versions.length).toBe(1);
     } finally {
-      process.env.COLLAB_PORT = String(TEST_COLLAB_PORT);
+      process.env.COLLAB_INTERNAL_URL = `http://127.0.0.1:${TEST_COLLAB_PORT}`;
     }
   });
 
@@ -450,7 +479,7 @@ describe('Document Versioning Integration Tests', () => {
     const resNoKey = await fetch(`http://127.0.0.1:${TEST_COLLAB_PORT}/internal/documents/${docA1Id}/restore`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ versionNumber: 1, userId: editorId }),
+      body: JSON.stringify({ workspaceId: workspaceAId, versionNumber: 1, userId: editorId }),
     });
     expect(resNoKey.status).toBe(401);
 
@@ -461,7 +490,7 @@ describe('Document Versioning Integration Tests', () => {
         'Content-Type': 'application/json',
         'x-internal-key': 'incorrect-secret-key',
       },
-      body: JSON.stringify({ versionNumber: 1, userId: editorId }),
+      body: JSON.stringify({ workspaceId: workspaceAId, versionNumber: 1, userId: editorId }),
     });
     expect(resBadKey.status).toBe(401);
 
@@ -472,7 +501,7 @@ describe('Document Versioning Integration Tests', () => {
         'Content-Type': 'application/json',
         'x-internal-key': getEnv().INTERNAL_SERVICE_KEY,
       },
-      body: JSON.stringify({ versionNumber: 1, userId: viewerId }),
+      body: JSON.stringify({ workspaceId: workspaceAId, versionNumber: 1, userId: viewerId }),
     });
     expect(resViewer.status).toBe(403);
   });

@@ -18,22 +18,12 @@ interface WorkspaceMemberItem {
   role: 'owner' | 'admin' | 'editor' | 'viewer';
 }
 
-function calculateEffectiveRole(
+export function calculateEffectiveRole(
   workspaceRole: string | undefined,
   overrideRole: 'editor' | 'viewer' | 'none',
 ): string {
-  if (overrideRole === 'none') {
-    return 'Denied (No Access)';
-  }
-  if (workspaceRole === 'owner' || workspaceRole === 'admin') {
-    return workspaceRole === 'owner' ? 'Owner' : 'Admin';
-  }
-  if (workspaceRole === 'editor') {
-    return overrideRole === 'viewer' ? 'Viewer' : 'Editor';
-  }
-  if (workspaceRole === 'viewer') {
-    return overrideRole === 'editor' ? 'Editor' : 'Viewer';
-  }
+  if (workspaceRole === 'owner') return 'Owner';
+  if (overrideRole === 'none') return 'Denied (No Access)';
   return overrideRole === 'editor' ? 'Editor' : 'Viewer';
 }
 
@@ -117,7 +107,7 @@ export function DocumentPermissionsModal({
       fetchPermissionsAndMembers();
     } catch (err) {
       if (err instanceof ApiError && err.status === 403) {
-        showToast('Access denied: Only owners and admins can set document permissions', 'error');
+        showToast('You cannot change permissions for this member', 'error');
       } else if (err instanceof ApiError) {
         showToast(err.message || 'Failed to set document permission', 'error');
       } else {

@@ -1,10 +1,10 @@
+import { notifyAccessChange } from '@knowledge/redis';
 import { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { WorkspaceRole } from '@knowledge/types';
 import { authMiddleware } from '../middleware/auth';
 import { rlsMiddleware } from '../middleware/rls';
 import { requireWorkspace } from '../middleware/require-workspace';
-import { emitAuditEvent } from '../lib/audit';
 import {
   createWorkspace,
   getUserWorkspaces,
@@ -47,19 +47,6 @@ workspaceRouter.post('/api/v1/workspaces', async (req: Request, res: Response, n
     const userId = req.user!.userId;
 
     const workspace = await createWorkspace(req.db!, userId, name);
-
-    await req.db!.execute(async (trx) => {
-      await emitAuditEvent(trx, {
-        workspaceId: workspace.id,
-        actorId: userId,
-        action: 'workspace.created',
-        resourceType: 'workspace',
-        resourceId: workspace.id,
-        metadata: { name: workspace.name, slug: workspace.slug },
-        ipAddress: req.ip,
-        userAgent: req.get('user-agent'),
-      });
-    });
 
     res.status(201).json({ workspace });
   } catch (err) {
@@ -104,21 +91,6 @@ workspaceRouter.patch(
       const updates = updateWorkspaceSchema.parse(req.body);
       const workspace = await updateWorkspace(req.db!, req.params.workspaceId, updates);
 
-      if (req.db) {
-        await req.db.execute(async (trx) => {
-          await emitAuditEvent(trx, {
-            workspaceId: req.params.workspaceId,
-            actorId: req.user!.userId,
-            action: 'workspace.settings.updated',
-            resourceType: 'workspace',
-            resourceId: req.params.workspaceId,
-            metadata: updates,
-            ipAddress: req.ip,
-            userAgent: req.get('user-agent'),
-          });
-        });
-      }
-
       res.json({ workspace });
     } catch (err) {
       next(err);
@@ -133,19 +105,9 @@ workspaceRouter.delete(
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const workspaceId = req.params.workspaceId;
-      await req.db!.execute(async (trx) => {
-        await emitAuditEvent(trx, {
-          workspaceId,
-          actorId: req.user!.userId,
-          action: 'workspace.deleted',
-          resourceType: 'workspace',
-          resourceId: workspaceId,
-          ipAddress: req.ip,
-          userAgent: req.get('user-agent'),
-        });
-      });
 
       await deleteWorkspace(req.db!, workspaceId);
+      notifyAccessChange(req.params.workspaceId);
       res.json({ ok: true });
     } catch (err) {
       next(err);
@@ -181,19 +143,7 @@ workspaceRouter.post(
       }
 
       const result = await addWorkspaceMember(req.db!, req.params.workspaceId, email, role as WorkspaceRole);
-
-      await req.db!.execute(async (trx) => {
-        await emitAuditEvent(trx, {
-          workspaceId: req.params.workspaceId,
-          actorId: req.user!.userId,
-          action: 'workspace.member.added',
-          resourceType: 'user',
-          resourceId: result.user.id,
-          metadata: { email: result.user.email, role },
-          ipAddress: req.ip,
-          userAgent: req.get('user-agent'),
-        });
-      });
+      notifyAccessChange(req.params.workspaceId);
 
       res.status(201).json({ member: result });
     } catch (err) {
@@ -218,19 +168,7 @@ workspaceRouter.patch(
         role as WorkspaceRole,
         req.workspaceRole!,
       );
-
-      await req.db!.execute(async (trx) => {
-        await emitAuditEvent(trx, {
-          workspaceId: req.params.workspaceId,
-          actorId: req.user!.userId,
-          action: 'workspace.member.role_changed',
-          resourceType: 'user',
-          resourceId: targetUserId,
-          metadata: { newRole: role },
-          ipAddress: req.ip,
-          userAgent: req.get('user-agent'),
-        });
-      });
+      notifyAccessChange(req.params.workspaceId);
 
       res.json({ member: result });
     } catch (err) {
@@ -253,18 +191,7 @@ workspaceRouter.delete(
         targetUserId,
         req.user!.userId,
       );
-
-      await req.db!.execute(async (trx) => {
-        await emitAuditEvent(trx, {
-          workspaceId: req.params.workspaceId,
-          actorId: req.user!.userId,
-          action: 'workspace.member.removed',
-          resourceType: 'user',
-          resourceId: targetUserId,
-          ipAddress: req.ip,
-          userAgent: req.get('user-agent'),
-        });
-      });
+      notifyAccessChange(req.params.workspaceId);
 
       res.json({ ok: true });
     } catch (err) {

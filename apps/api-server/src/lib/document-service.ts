@@ -1,3 +1,7 @@
+import { emitAuditEvent } from './audit';
+import { AppError } from '../middleware/error-handler';
+import { getEnv } from '@knowledge/config';
+import type { Selectable } from 'kysely';
 import crypto from 'crypto';
 import { Kysely, Transaction, sql } from 'kysely';
 import { Database, ScopedDb } from '@knowledge/database';
@@ -134,7 +138,7 @@ export async function createDocument(scopedDb: ScopedDb, input: CreateDocumentIn
 
     const docId = crypto.randomUUID();
 
-    return db
+    const result = await db
       .insertInto('documents')
       .values({
         id: docId,
@@ -159,6 +163,11 @@ export async function createDocument(scopedDb: ScopedDb, input: CreateDocumentIn
         'updated_at',
       ])
       .executeTakeFirstOrThrow();
+    await emitAuditEvent(db, {
+      ...scopedDb.auditContext, workspaceId, actorId: scopedDb.userId, action: 'document.created',
+      resourceType: 'document', resourceId: result.id, metadata: { title: result.title, parentId: result.parent_id },
+    });
+    return result;
   });
 }
 
@@ -264,43 +273,25 @@ export async function updateDocument(
   workspaceId: string,
   documentId: string,
   updates: UpdateDocumentInput,
+  handle?: string,
 ) {
-  return scopedDb.execute(async (db) => {
-    const existing = await db
-      .selectFrom('documents')
-      .where('id', '=', documentId)
-      .where('workspace_id', '=', workspaceId)
-      .select(['id', 'is_archived'])
-      .executeTakeFirst();
-
-    if (!existing) {
-      throw new Error('Document not found');
-    }
-
-    if (existing.is_archived) {
-      throw new Error('Cannot update an archived document');
-    }
-
-    const setValues: Record<string, unknown> = {
-      updated_at: new Date(),
-    };
-
-    if (updates.title !== undefined) {
-      setValues.title = updates.title.trim() || 'Untitled';
-    }
-
-    if (updates.contentText !== undefined) {
-      setValues.content_text = updates.contentText;
-    }
-
-    return db
-      .updateTable('documents')
-      .set(setValues)
-      .where('id', '=', documentId)
-      .where('workspace_id', '=', workspaceId)
-      .returningAll()
-      .executeTakeFirstOrThrow();
-  });
+  if (!handle || !/^[a-f0-9]{64}$/.test(handle)) throw new AppError('Live editing session required', 403);
+  const env = getEnv();
+  const response = await fetch(`${env.COLLAB_INTERNAL_URL}/internal/documents/${documentId}/edit`, {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
+    headers: { 'Content-Type': 'application/json', 'x-internal-key': env.INTERNAL_SERVICE_KEY },
+    body: JSON.stringify({ ...updates, workspaceId, userId: scopedDb.userId, handle }),
+  }).catch(() => { throw new AppError('Live editing unavailable', 503); });
+  if (!response.ok) {
+    const code = [400, 403, 409, 413].includes(response.status) ? response.status : 503;
+    throw new AppError('Live edit rejected', code);
+  }
+  const result = await response.json() as { document?: Selectable<Database['documents']> };
+  const document = result.document;
+  if (!document || document.id !== documentId || document.workspace_id !== workspaceId) {
+    throw new AppError('Invalid collaboration response', 503);
+  }
+  return document;
 }
 
 /**
@@ -391,7 +382,7 @@ export async function moveDocument(
       }
     }
 
-    return db
+    const result = await db
       .updateTable('documents')
       .set({
         parent_id: cleanNewParentId,
@@ -401,6 +392,11 @@ export async function moveDocument(
       .where('workspace_id', '=', workspaceId)
       .returningAll()
       .executeTakeFirstOrThrow();
+    await emitAuditEvent(db, {
+      ...scopedDb.auditContext, workspaceId, actorId: scopedDb.userId, action: 'document.moved',
+      resourceType: 'document', resourceId: result.id, metadata: { newParentId: result.parent_id },
+    });
+    return result;
   });
 }
 
@@ -421,7 +417,7 @@ export async function archiveDocument(scopedDb: ScopedDb, workspaceId: string, d
       throw new Error('Document not found');
     }
 
-    return db
+    const result = await db
       .updateTable('documents')
       .set({
         is_archived: true,
@@ -431,6 +427,11 @@ export async function archiveDocument(scopedDb: ScopedDb, workspaceId: string, d
       .where('workspace_id', '=', workspaceId)
       .returningAll()
       .executeTakeFirstOrThrow();
+    await emitAuditEvent(db, {
+      ...scopedDb.auditContext, workspaceId, actorId: scopedDb.userId, action: 'document.archived',
+      resourceType: 'document', resourceId: result.id, metadata: {},
+    });
+    return result;
   });
 }
 
@@ -467,16 +468,26 @@ export async function restoreDocument(scopedDb: ScopedDb, workspaceId: string, d
       }
     }
 
-    return db
+    // Authorize the archive transition separately from moving a live document.
+    // Both statements share this transaction, including any rollback.
+    const restored = await db
       .updateTable('documents')
-      .set({
-        is_archived: false,
-        parent_id: targetParentId,
-        updated_at: new Date(),
-      })
+      .set({ is_archived: false, updated_at: new Date() })
       .where('id', '=', documentId)
       .where('workspace_id', '=', workspaceId)
       .returningAll()
       .executeTakeFirstOrThrow();
+    const result = targetParentId === doc.parent_id ? restored : await db
+      .updateTable('documents')
+      .set({ parent_id: targetParentId })
+      .where('id', '=', documentId)
+      .where('workspace_id', '=', workspaceId)
+      .returningAll()
+      .executeTakeFirstOrThrow();
+    await emitAuditEvent(db, {
+      ...scopedDb.auditContext, workspaceId, actorId: scopedDb.userId, action: 'document.restored',
+      resourceType: 'document', resourceId: result.id, metadata: {},
+    });
+    return result;
   });
 }

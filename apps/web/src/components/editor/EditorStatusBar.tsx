@@ -89,7 +89,7 @@ export function EditorStatusBar({
     if (collabStatus === 'connecting') return 'Reconnecting...';
     if (collabStatus === 'disconnected') {
       if (saveState === 'editing' || saveState === 'saving') {
-        return 'Disconnected • Changes will sync when reconnected';
+        return 'Disconnected • Unconfirmed changes may be lost';
       }
       return 'Disconnected';
     }
@@ -139,4 +139,3 @@ export function EditorStatusBar({
     </div>
   );
 }
-

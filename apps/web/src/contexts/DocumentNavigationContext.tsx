@@ -10,6 +10,7 @@ import React, {
   useRef,
   ReactNode,
 } from 'react';
+import { onInvalidate } from '@/lib/read-cache';
 import { api, Document, ApiError } from '@/lib/api';
 
 export interface BreadcrumbItem {
@@ -149,6 +150,14 @@ export function DocumentNavigationProvider({
       }
     }
   }, []);
+
+  useEffect(() => onInvalidate(change => {
+    if (change.workspace && change.workspace !== currentWorkspaceIdRef.current) return;
+    fetchRequestIdRef.current++;
+    abortControllerRef.current?.abort();
+    setLoading(false);
+    setDocuments(prev => change.document ? prev.filter(doc => doc.id !== change.document) : []);
+  }), []);
 
   // When workspaceId changes, clear documents immediately and fetch
   useEffect(() => {

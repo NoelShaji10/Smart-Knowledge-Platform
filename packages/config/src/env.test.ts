@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { describe, it, expect } from 'vitest';
 import { parseEnv } from './env';
 
@@ -13,7 +14,8 @@ describe('env configuration schema', () => {
     MINIO_ACCESS_KEY: 'minioadmin',
     MINIO_SECRET_KEY: 'minioadmin',
     LITELLM_URL: 'http://localhost:4000',
-    JWT_SECRET: 'test-secret-key-123456',
+    JWT_SECRET: randomBytes(32).toString('hex'),
+    INTERNAL_SERVICE_KEY: randomBytes(32).toString('base64'),
   };
 
   it('parses valid environment configuration with defaults', () => {
@@ -262,6 +264,43 @@ describe('env configuration schema', () => {
     } catch (err: any) {
       expect(err.message).toContain('SMTP_PASS is required');
       expect(err.message).not.toContain('secret-smtp-password');
+    }
+  });
+});
+
+describe('production service boundary', () => {
+  const prod = {
+    NODE_ENV: 'production', SMTP_USER: 'user', SMTP_PASS: 'pass', SMTP_HOST: 'smtp.local',
+    EMAIL_ENCRYPTION_KEY: randomBytes(32).toString('hex'),
+    JWT_SECRET: randomBytes(32).toString('hex'),
+    INTERNAL_SERVICE_KEY: randomBytes(48).toString('base64'),
+  };
+
+  it.each(['JWT_SECRET', 'INTERNAL_SERVICE_KEY'])('rejects unsafe %s without echoing it', field => {
+    for (const value of [undefined, '', '        ', 'test-secret-jwt-key-min-8-chars',
+      'internal-service-secret-key-min-8-chars', 'dev-secret-jwt-key-do-not-use-in-production',
+      randomBytes(31).toString('hex'), 'aa'.repeat(32)]) {
+      const parse = () => parseEnv({ ...prod, [field]: value });
+      expect(parse).toThrow(field);
+      if (value?.trim()) expect(parse).not.toThrow(value);
+    }
+  });
+
+  it('rejects reuse even across encodings', () => {
+    for (const key of [prod.JWT_SECRET, Buffer.from(prod.JWT_SECRET, 'hex').toString('base64')]) {
+      expect(() => parseEnv({ ...prod, INTERNAL_SERVICE_KEY: key })).toThrow(/independent/);
+    }
+  });
+
+  it('accepts independent keys and private origins only', () => {
+    expect(parseEnv(prod).COLLAB_INTERNAL_URL).toBe('http://127.0.0.1:3003');
+    expect(parseEnv({ ...prod, COLLAB_INTERNAL_HOST: '10.0.0.5',
+      COLLAB_INTERNAL_URL: 'https://192.168.3.4:444' }).COLLAB_INTERNAL_URL).toBe('https://192.168.3.4:444');
+    for (const host of ['0.0.0.0', '::', '8.8.8.8', '169.254.169.254']) {
+      expect(() => parseEnv({ ...prod, COLLAB_INTERNAL_HOST: host })).toThrow('COLLAB_INTERNAL_HOST');
+    }
+    for (const url of ['http://8.8.8.8', 'http://user@127.0.0.1', 'http://127.0.0.1/path', 'file:///']) {
+      expect(() => parseEnv({ ...prod, COLLAB_INTERNAL_URL: url })).toThrow('COLLAB_INTERNAL_URL');
     }
   });
 });

@@ -7,7 +7,7 @@ import { EditorToolbar } from './EditorToolbar';
 import { EditorStatusBar } from './EditorStatusBar';
 import { useToast } from '@/components/ui';
 import { useEditorSetup } from '@/hooks/useEditorSetup';
-import { useEditorAutosave, SaveState } from '@/hooks/useEditorAutosave';
+import type { SaveState } from '@/hooks/useEditorAutosave';
 import { useCollaboration, CollabUser } from '@/hooks/useCollaboration';
 import { useAuth } from '@/contexts/AuthContext';
 import { getCollaboratorColor } from '@/lib/collab-colors';
@@ -25,6 +25,7 @@ export interface DocumentEditorProps {
   collaborative?: boolean;
   onSaveStateChange?: (state: SaveState) => void;
   onDocumentUpdated?: (doc: Document) => void;
+  onLiveChange?: (state: { documentId: string; connected: boolean; editing: boolean }) => void;
   onConnectedUsersChange?: (users: CollabUser[]) => void;
 }
 
@@ -36,6 +37,7 @@ export function DocumentEditor({
   onSaveStateChange,
   onDocumentUpdated,
   onConnectedUsersChange,
+  onLiveChange,
 }: DocumentEditorProps) {
   const isCollaborative = collaborative ?? (!readOnly && !document.is_archived);
   const { user: authUser } = useAuth();
@@ -70,6 +72,7 @@ export function DocumentEditor({
     provider,
     yDoc,
     status: collabStatus,
+    editable,
     persistenceState: collabPersistenceState,
     connectedUsers,
     flushPersistence,
@@ -86,29 +89,32 @@ export function DocumentEditor({
     }
   }, [connectedUsers, onConnectedUsersChange]);
 
-  const saveFn = useCallback(
-    async (newTitle: string, newContent: string, _saveRev: number) => {
-      if (isCollaborative) return;
-      const res = await api.updateDocument(workspaceId, document.id, {
-        title: newTitle,
-        contentText: newContent,
-      });
-
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(
-          new CustomEvent('document:updated', { detail: { document: res.document } }),
-        );
+  const isEditable = !readOnly && isCollaborative && collabStatus === 'connected' && editable;
+  useEffect(() => {
+    onLiveChange?.({ documentId: document.id, connected: collabStatus === 'connected', editing: isEditable });
+  }, [document.id, isEditable, collabStatus, onLiveChange]);
+  const authority = useRef(0);
+  const titleInterrupted = useRef(false);
+  useEffect(() => {
+    authority.current++;
+    if (!isEditable) {
+      if (titleDebounceTimerRef.current || inFlightTitlePromiseRef.current) {
+        titleInterrupted.current = true;
+        setCollabTitleSaveState('error');
       }
-
-      if (onDocumentUpdated) {
-        onDocumentUpdated(res.document);
-      }
-    },
-    [workspaceId, document.id, onDocumentUpdated, isCollaborative],
-  );
+      setTitle(document.title || 'Untitled Document');
+      pendingTitleToSaveRef.current = null;
+      inFlightTitlePromiseRef.current = null;
+      if (titleDebounceTimerRef.current) clearTimeout(titleDebounceTimerRef.current);
+      titleDebounceTimerRef.current = null;
+    }
+    return () => { authority.current++; };
+  }, [document.id, isEditable, provider]);
 
   const executeTitleSave = useCallback(
     async (titleToSend: string): Promise<void> => {
+      if (!isEditable || !provider?.canEdit) return;
+      const epoch = authority.current;
       setCollabTitleSaveState('saving');
       const docIdAtStart = document.id;
 
@@ -117,7 +123,7 @@ export function DocumentEditor({
           const res = await api.updateDocument(workspaceId, docIdAtStart, { title: titleToSend });
 
           // Document switch safety guard
-          if (lastDocIdRef.current !== docIdAtStart) {
+          if (epoch !== authority.current || !provider.canEdit || lastDocIdRef.current !== docIdAtStart) {
             return;
           }
 
@@ -127,6 +133,7 @@ export function DocumentEditor({
           if (nextPending !== null && nextPending !== titleToSend) {
             await executeTitleSave(nextPending);
           } else {
+            titleInterrupted.current = false;
             setCollabTitleSaveState('saved');
             if (typeof window !== 'undefined') {
               window.dispatchEvent(
@@ -139,7 +146,7 @@ export function DocumentEditor({
           }
         } catch (err) {
           // Document switch safety guard
-          if (lastDocIdRef.current !== docIdAtStart) {
+          if (epoch !== authority.current || !provider.canEdit || lastDocIdRef.current !== docIdAtStart) {
             return;
           }
 
@@ -151,14 +158,14 @@ export function DocumentEditor({
             showToast('Failed to save document title', 'error');
           }
         } finally {
-          inFlightTitlePromiseRef.current = null;
+          if (epoch === authority.current) inFlightTitlePromiseRef.current = null;
         }
       })();
 
       inFlightTitlePromiseRef.current = savePromise;
       return savePromise;
     },
-    [workspaceId, document.id, onDocumentUpdated, showToast],
+    [workspaceId, document.id, onDocumentUpdated, showToast, isEditable, provider],
   );
 
   const queueCollabTitleSave = useCallback(
@@ -181,6 +188,7 @@ export function DocumentEditor({
       }
 
       titleDebounceTimerRef.current = setTimeout(() => {
+        titleDebounceTimerRef.current = null;
         queueCollabTitleSave(newTitle);
       }, 500);
     },
@@ -195,68 +203,22 @@ export function DocumentEditor({
     };
   }, []);
 
-  // In collaborative mode, disable autosave completely (readOnly: true)
-  const {
-    saveState,
-    hasUnsavedChanges,
-    editRevRef,
-    triggerDebouncedSave,
-    triggerImmediateSave,
-    resetEditState,
-  } = useEditorAutosave({
-    readOnly: readOnly || isCollaborative,
-    saveFn,
-    onSaveStateChange,
-    debounceMs: 1000,
-  });
-
-  const handleEditorUpdate = useCallback(
-    ({ html }: { html: string }) => {
-      if (isCollaborative) return;
-      triggerDebouncedSave(title, html);
-    },
-    [title, triggerDebouncedSave, isCollaborative],
-  );
-
   const handleToggleLinkPopover = useCallback(() => {
-    if (readOnly) return;
+    if (!isEditable || !provider?.canEdit) return;
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('editor:toggle-link-popover'));
     }
-  }, [readOnly]);
-
-  const latestEditorRef = useRef<ReturnType<typeof useEditorSetup>['editor'] | null>(null);
+  }, [isEditable, provider]);
 
   const handleManualSave = useCallback(() => {
-    if (readOnly) return;
-    if (isCollaborative) {
-      if (titleDebounceTimerRef.current) {
-        clearTimeout(titleDebounceTimerRef.current);
-        titleDebounceTimerRef.current = null;
-        queueCollabTitleSave(title);
-      }
-      flushPersistence();
-    } else {
-      const currentHtml = latestEditorRef.current ? latestEditorRef.current.getHTML() : document.content_text;
-      triggerImmediateSave(title, currentHtml);
+    if (!isEditable || !provider?.canEdit) return;
+    if (titleDebounceTimerRef.current) {
+      clearTimeout(titleDebounceTimerRef.current);
+      titleDebounceTimerRef.current = null;
+      queueCollabTitleSave(title);
     }
-  }, [
-    readOnly,
-    isCollaborative,
-    document.content_text,
-    title,
-    queueCollabTitleSave,
-    flushPersistence,
-    triggerImmediateSave,
-  ]);
-
-  const isEditable = useMemo(() => {
-    if (readOnly) return false;
-    if (isCollaborative) {
-      return collabStatus === 'connected';
-    }
-    return true;
-  }, [readOnly, isCollaborative, collabStatus]);
+    flushPersistence();
+  }, [isEditable, provider, title, queueCollabTitleSave, flushPersistence]);
 
   const shortcutsExtension = useMemo(() => {
     return KeyboardShortcutsExtension.configure({
@@ -268,16 +230,13 @@ export function DocumentEditor({
 
   // 2. Editor Setup with yDoc and provider for collaborative mode
   const { editor } = useEditorSetup({
-    content: document.content_text || '<p></p>',
+    content: isCollaborative ? '<p></p>' : document.content_text || '<p></p>',
     editable: isEditable,
     extensions: [shortcutsExtension],
-    onUpdate: handleEditorUpdate,
     yDoc: isCollaborative ? yDoc : null,
-    provider: isCollaborative ? provider : null,
+    provider: isCollaborative && collabStatus === 'connected' ? provider : null,
     user: currentUser ? { name: currentUser.displayName, color: currentUser.color } : undefined,
   });
-
-  latestEditorRef.current = editor;
 
   // Dynamically set editor editable state when connection status or readOnly state changes
   useEffect(() => {
@@ -326,7 +285,7 @@ export function DocumentEditor({
       inFlightTitlePromiseRef.current = null;
       setCollabTitleSaveState('saved');
       if (isDocumentSwitch) {
-        resetEditState();
+        titleInterrupted.current = false;
         setIsFocusMode(false);
       }
       setTitle(document.title || 'Untitled Document');
@@ -336,11 +295,9 @@ export function DocumentEditor({
       }
     } else {
       if (!isCollaborative) {
-        if (!hasUnsavedChanges && editRevRef.current === 0) {
-          setTitle(document.title || 'Untitled Document');
-          if (editor && editor.getHTML() !== document.content_text) {
-            editor.commands.setContent(document.content_text || '<p></p>');
-          }
+        setTitle(document.title || 'Untitled Document');
+        if (editor && editor.getHTML() !== document.content_text) {
+          editor.commands.setContent(document.content_text || '<p></p>');
         }
       } else {
         if (collabTitleSaveState === 'saved' && pendingTitleToSaveRef.current === null && inFlightTitlePromiseRef.current === null) {
@@ -354,9 +311,6 @@ export function DocumentEditor({
     document.title,
     document.content_text,
     editor,
-    hasUnsavedChanges,
-    editRevRef,
-    resetEditState,
     isCollaborative,
     collabTitleSaveState,
   ]);
@@ -368,7 +322,7 @@ export function DocumentEditor({
     pendingTitleToSaveRef.current !== null ||
     inFlightTitlePromiseRef.current !== null;
 
-  const effectiveHasUnsavedChanges = isCollaborative ? hasCollabUnsavedChanges : hasUnsavedChanges;
+  const effectiveHasUnsavedChanges = isCollaborative && hasCollabUnsavedChanges;
 
   // Unsaved changes unload guard
   useEffect(() => {
@@ -383,14 +337,10 @@ export function DocumentEditor({
   }, [effectiveHasUnsavedChanges]);
 
   const handleTitleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!isEditable || !provider?.canEdit) return;
     const val = e.target.value;
     setTitle(val);
-    if (!isCollaborative) {
-      const currentHtml = editor ? editor.getHTML() : document.content_text;
-      triggerDebouncedSave(val, currentHtml);
-    } else {
-      triggerCollabTitleSave(val);
-    }
+    triggerCollabTitleSave(val);
   };
 
   const effectiveSaveState: SaveState = useMemo(() => {
@@ -398,9 +348,9 @@ export function DocumentEditor({
       return 'readonly';
     }
 
-    if (!isCollaborative) {
-      return saveState;
-    }
+    if (!isCollaborative) return 'readonly';
+    if (provider?.interrupted) return 'error';
+    if (collabStatus === 'connected' && !editable) return 'readonly';
 
     // 1. Check title save state first
     if (collabTitleSaveState === 'error') {
@@ -443,7 +393,7 @@ export function DocumentEditor({
   }, [
     readOnly,
     isCollaborative,
-    saveState,
+    editable, provider, provider?.interrupted,
     collabTitleSaveState,
     collabStatus,
     collabPersistenceState,
@@ -457,9 +407,7 @@ export function DocumentEditor({
 
   const editorMode: EditorMode = isCollaborative
     ? 'collaborative'
-    : readOnly
-    ? 'readonly'
-    : 'editing';
+    : 'readonly';
 
   const contextValue: EditorContextType = {
     editor,
@@ -469,13 +417,7 @@ export function DocumentEditor({
     editorMode,
     isFocusMode,
     toggleFocusMode,
-    triggerSave: (newTitle: string, newContent: string) => {
-      if (!isCollaborative) {
-        triggerImmediateSave(newTitle, newContent);
-      } else {
-        handleManualSave();
-      }
-    },
+    triggerSave: handleManualSave,
     collabStatus,
     connectedUsers: isCollaborative ? connectedUsers : [],
   };
@@ -492,7 +434,7 @@ export function DocumentEditor({
         {isCollaborative && (
           <ConnectionStatusBanner
             status={collabStatus}
-            readOnly={readOnly}
+            readOnly={!isEditable}
             onRetry={() => {
               if (provider) {
                 provider.connect();
@@ -501,6 +443,9 @@ export function DocumentEditor({
           />
         )}
 
+        {(provider?.interrupted || titleInterrupted.current) && (
+          <p role="alert">Some changes were not confirmed before disconnect. Check the server copy before continuing.</p>
+        )}
         {/* Document Meta Ribbon */}
         <div className={styles.metaRibbon} aria-label="Document metadata">
           <div className={styles.metaLeft}>
@@ -522,7 +467,7 @@ export function DocumentEditor({
                 <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z" />
                 <circle cx="12" cy="12" r="3" />
               </svg>
-              <span>{isCollaborative ? 'Live Edit Mode' : (readOnly ? 'View Only' : 'Standard Edit Mode')}</span>
+              <span>{isEditable ? 'Live Edit Mode' : 'View Only'}</span>
             </span>
           </div>
         </div>
@@ -531,7 +476,7 @@ export function DocumentEditor({
           type="text"
           value={title}
           onChange={handleTitleChange}
-          disabled={readOnly || (isCollaborative && collabStatus !== 'connected')}
+          disabled={!isEditable}
           placeholder="Untitled Document"
           className={styles.titleInput}
           aria-label="Document Title"
@@ -539,8 +484,8 @@ export function DocumentEditor({
 
         <EditorToolbar
           editor={editor}
-          disabled={readOnly || (isCollaborative && collabStatus !== 'connected')}
-          readOnly={readOnly}
+          disabled={!isEditable}
+          readOnly={!isEditable}
           isFocusMode={isFocusMode}
           onToggleFocusMode={toggleFocusMode}
         />
@@ -553,7 +498,7 @@ export function DocumentEditor({
           editor={editor}
           collabStatus={isCollaborative ? collabStatus : undefined}
           connectedUsers={isCollaborative ? connectedUsers : []}
-          readOnly={readOnly || (isCollaborative && collabStatus !== 'connected')}
+          readOnly={!isEditable}
           saveState={effectiveSaveState}
         />
       </div>

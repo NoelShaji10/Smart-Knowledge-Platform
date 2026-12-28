@@ -1,7 +1,7 @@
 'use client';
 
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
-import { api, User, ApiError, setAccessToken, onAuthFailure } from '@/lib/api';
+import { api, User, ApiError, setAccessToken, getAccessToken, onAuthFailure } from '@/lib/api';
 
 export interface RegisterResult {
   user: User;
@@ -61,7 +61,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (token && isMounted) {
           try {
             const meRes = await api.getMe();
-            if (meRes.user && isMounted) {
+            if (meRes.user && isMounted && getAccessToken() === token) {
               setUser(meRes.user);
             }
           } catch {
@@ -69,7 +69,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               const parts = token.split('.');
               if (parts.length === 3) {
                 const payload = JSON.parse(atob(parts[1]));
-                if (payload?.sub && isMounted) {
+                if (payload?.sub && isMounted && getAccessToken() === token) {
                   setUser({
                     id: payload.sub,
                     email: payload.email || 'user@example.com',
@@ -198,6 +198,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const handleLogout = async () => {
+    setUser(null);
+    setAccessToken(null);
     try {
       await api.logout();
     } catch {
@@ -209,6 +211,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const handleLogoutAll = async (): Promise<{ ok: boolean; remoteRevoked: boolean }> => {
+    setUser(null);
+    setAccessToken(null);
     let remoteRevoked = false;
     try {
       const res = await api.logoutAll();
@@ -228,7 +232,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const token = await api.refresh();
       if (token) {
         const meRes = await api.getMe();
-        if (meRes.user) {
+        if (meRes.user && getAccessToken() === token) {
           setUser(meRes.user);
           return meRes.user;
         }
@@ -256,7 +260,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         clearRegistrationNotice,
       }}
     >
-      {children}
+      <React.Fragment key={user?.id ?? 'anonymous'}>{children}</React.Fragment>
     </AuthContext.Provider>
   );
 }

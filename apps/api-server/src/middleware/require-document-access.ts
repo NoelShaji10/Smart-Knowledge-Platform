@@ -72,6 +72,16 @@ export function requireDocumentAccess(capability: DocumentCapability) {
           break;
       }
 
+      if (!hasCapability && capability === 'edit' && result.capabilities.canRead &&
+          req.route.path.includes('/versions')) {
+        const doc = await req.db.execute(db => db.selectFrom('documents')
+          .where('workspace_id', '=', workspaceId).where('id', '=', documentId)
+          .select('is_archived').executeTakeFirst());
+        if (doc?.is_archived) {
+          res.status(400).json({ error: 'Cannot change versions of an archived document' });
+          return;
+        }
+      }
       if (!hasCapability) {
         res.status(403).json({ error: 'Insufficient permissions for this document operation' });
         return;

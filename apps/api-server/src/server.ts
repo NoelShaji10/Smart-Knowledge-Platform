@@ -2,6 +2,7 @@ import { createApiApp } from './app';
 import { getEnv } from '@knowledge/config';
 
 export function startApiServer() {
+  getEnv(); // Validate production credentials before binding the public port.
   const app = createApiApp();
   const rawPort = process.env.API_PORT || process.env.PORT || '3002';
   // Default API server to port 3002 so Next.js frontend uses 3000 and collab-server uses 3001

@@ -1,6 +1,8 @@
+import { liveEdit } from './fixtures/live-edit';
+import { createApiApp } from '../../apps/api-server/src/app';
 import { describe, it, expect, beforeAll } from 'vitest';
 import { runMigrations, getSystemDb, createScopedDb } from '@knowledge/database';
-import { registerUser } from '@knowledge/auth';
+import { registerUser, loginUser } from '@knowledge/auth';
 import { createWorkspace } from '../../apps/api-server/src/lib/workspace-service';
 import {
   createDocument,
@@ -17,6 +19,7 @@ import {
 describe('Document Core Service Integration Tests', () => {
   let isDbConnected = false;
 
+  let token: string;
   let userA_id: string;
   let userB_id: string;
 
@@ -41,6 +44,7 @@ describe('Document Core Service Integration Tests', () => {
         displayName: 'User B',
       });
 
+      token = (await loginUser(sysDb, { email: userA.email, password: 'Password123!' })).accessToken;
       userA_id = userA.id;
       userB_id = userB.id;
 
@@ -206,10 +210,13 @@ describe('Document Core Service Integration Tests', () => {
       createdBy: userA_id,
     });
 
+    await expect(updateDocument(scopedDbA, workspaceA_id, doc.id, { title: 'unverified' }))
+      .rejects.toMatchObject({ status: 403 });
+    const session = await liveEdit(createApiApp(), token, workspaceA_id, doc.id);
     const updated = await updateDocument(scopedDbA, workspaceA_id, doc.id, {
       title: 'Updated Title',
       contentText: 'Updated Content',
-    });
+    }, session.handle);
 
     expect(updated.title).toBe('Updated Title');
     expect(updated.content_text).toBe('Updated Content');

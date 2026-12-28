@@ -1,3 +1,4 @@
+import { calculateEffectiveRole } from '../components/documents/DocumentPermissionsModal';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { api, setAccessToken } from '../lib/api';
 
@@ -182,23 +183,8 @@ describe('Task T9: Document Permissions, Version History & Archive Tests', () =>
     });
 
     it('calculates effective document role faithfully from workspace role and document override', () => {
-      function calculateEffectiveRole(
-        workspaceRole: string | undefined,
-        overrideRole: 'editor' | 'viewer' | 'none',
-      ): string {
-        if (overrideRole === 'none') return 'Denied (No Access)';
-        if (workspaceRole === 'owner' || workspaceRole === 'admin') {
-          return workspaceRole === 'owner' ? 'Owner' : 'Admin';
-        }
-        if (workspaceRole === 'editor') {
-          return overrideRole === 'viewer' ? 'Viewer' : 'Editor';
-        }
-        if (workspaceRole === 'viewer') {
-          return overrideRole === 'editor' ? 'Editor' : 'Viewer';
-        }
-        return overrideRole === 'editor' ? 'Editor' : 'Viewer';
-      }
-
+      expect(calculateEffectiveRole('owner', 'none')).toBe('Owner');
+      expect(calculateEffectiveRole('admin', 'viewer')).toBe('Viewer');
       // Owner with viewer override -> Owner (workspace authority)
       expect(calculateEffectiveRole('owner', 'viewer')).toBe('Owner');
       // Admin with none override -> Denied (explicit document block)

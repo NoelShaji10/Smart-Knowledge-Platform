@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { activeAccount, cachedDocument, onInvalidate, rememberDocument } from '@/lib/read-cache';
 import { useRouter } from 'next/navigation';
 import {
   api,
@@ -38,6 +39,7 @@ export default function DocumentPage({
   });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [live, setLive] = useState({ documentId: '', connected: false, editing: false });
   const [saveState, setSaveState] = useState<SaveState>('idle');
   const [showHistory, setShowHistory] = useState(false);
   const [connectedUsers, setConnectedUsers] = useState<CollabUser[]>([]);
@@ -63,6 +65,45 @@ export default function DocumentPage({
     }
   }, [workspaceId, activeWorkspace, loadWorkspace]);
 
+  useEffect(() => {
+    const account = activeAccount();
+    if (!account) return;
+    const scope = { account, workspace: workspaceId, document: documentId };
+    const unsubscribe = onInvalidate(change => {
+      if (change.account !== account || (change.workspace && change.workspace !== workspaceId) ||
+          (change.document && change.document !== documentId)) return;
+      fetchRequestIdRef.current++;
+      abortControllerRef.current?.abort();
+      setDocument(null);
+      setConnectedUsers([]);
+      setShowHistory(false);
+      setLoading(false);
+      setError('Access expired or revoked. Reconnect to verify access.');
+    });
+    const refresh = async () => {
+      if (!navigator.onLine || activeAccount() !== account || !cachedDocument(scope)) return;
+      const request = fetchRequestIdRef.current;
+      const at = Date.now();
+      try {
+        const res = await api.getDocument(workspaceId, documentId);
+        if (request !== fetchRequestIdRef.current || !isMountedRef.current || activeAccount() !== account) return;
+        rememberDocument(scope, res, at);
+        setDocument(res.document);
+        setCapabilities(res.capabilities);
+      } catch { /* A failed request never extends the grant. */ }
+    };
+    const timer = setInterval(refresh, 10 * 60_000);
+    window.addEventListener('document:rehydrated', refresh);
+    window.addEventListener('online', refresh);
+    return () => {
+      unsubscribe();
+      clearInterval(timer);
+      window.removeEventListener('online', refresh);
+      window.removeEventListener('document:rehydrated', refresh);
+      fetchRequestIdRef.current++;
+    };
+  }, [workspaceId, documentId]);
+
   const fetchDocument = useCallback(async () => {
     if (!workspaceId || !documentId) return;
 
@@ -73,6 +114,9 @@ export default function DocumentPage({
     abortControllerRef.current = controller;
 
     const currentRequestId = ++fetchRequestIdRef.current;
+    const account = activeAccount();
+    const scope = account && { account, workspace: workspaceId, document: documentId };
+    const at = Date.now();
 
     setLoading(true);
     setError(null);
@@ -82,6 +126,7 @@ export default function DocumentPage({
       if (currentRequestId !== fetchRequestIdRef.current || !isMountedRef.current) {
         return;
       }
+      if (scope) rememberDocument(scope, res, at);
       setDocument(res.document);
       setCapabilities(res.capabilities);
       setError(null);
@@ -91,6 +136,14 @@ export default function DocumentPage({
       }
       if ((err as Error)?.name === 'AbortError') {
         return;
+      }
+      if (scope && err instanceof ApiError && (err.status === 0 || err.status >= 500)) {
+        const cached = cachedDocument(scope);
+        if (cached) {
+          setDocument(cached.document);
+          setCapabilities(cached.capabilities);
+          return;
+        }
       }
       setDocument(null);
       if (err instanceof ApiError) {
@@ -133,7 +186,7 @@ export default function DocumentPage({
     }
   };
 
-  if (loading) {
+  if (loading || (document && document.id !== documentId)) {
     return (
       <div className={styles.pageWrapper}>
         <div style={{ padding: 'var(--space-6)', maxWidth: 780, margin: '0 auto', width: '100%' }}>
@@ -180,6 +233,8 @@ export default function DocumentPage({
     );
   }
 
+  const connected = live.documentId === documentId && live.connected;
+  const editing = connected && live.editing && capabilities.canEdit && !document.is_archived;
   const isReadOnly = !capabilities.canEdit || document.is_archived;
 
   return (
@@ -187,7 +242,10 @@ export default function DocumentPage({
       <DocumentHeader
         workspaceId={workspaceId}
         document={document}
-        capabilities={capabilities}
+        capabilities={document.is_archived ? capabilities : {
+          ...capabilities, canEdit: editing, canArchive: connected && capabilities.canArchive,
+          canManagePermissions: connected && capabilities.canManagePermissions,
+        }}
         saveState={saveState}
         connectedUsers={connectedUsers}
         onToggleHistory={() => setShowHistory((prev) => !prev)}
@@ -234,10 +292,12 @@ export default function DocumentPage({
       <div className={styles.bodyLayout}>
         <div className={styles.editorContainer}>
           <DocumentEditor
+            key={workspaceId + '/' + documentId}
             workspaceId={workspaceId}
             document={document}
             readOnly={isReadOnly}
             collaborative={!document.is_archived}
+            onLiveChange={setLive}
             onSaveStateChange={setSaveState}
             onDocumentUpdated={handleDocumentUpdated}
             onConnectedUsersChange={setConnectedUsers}
@@ -248,7 +308,7 @@ export default function DocumentPage({
           <VersionHistoryPanel
             workspaceId={workspaceId}
             documentId={document.id}
-            canEdit={capabilities.canEdit && !document.is_archived}
+            canEdit={editing}
             onClose={() => setShowHistory(false)}
             onVersionRestored={(newDoc) => {
               handleDocumentUpdated(newDoc);

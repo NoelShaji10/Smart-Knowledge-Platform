@@ -27,3 +27,10 @@ export async function subscribeToChannel<T>(
     }
   });
 }
+
+export const ACCESS_CHANNEL = 'collab:access-changed';
+
+export function notifyAccessChange(workspaceId: string) {
+  // A hint only. Dispatch and idle sweeps check PostgreSQL even if Redis is down.
+  void publishMessage(ACCESS_CHANNEL, workspaceId).catch(() => undefined);
+}

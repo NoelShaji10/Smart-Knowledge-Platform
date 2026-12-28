@@ -3,7 +3,7 @@ import * as encoding from 'lib0/encoding';
 import * as decoding from 'lib0/decoding';
 import * as syncProtocol from 'y-protocols/sync';
 import * as awarenessProtocol from 'y-protocols/awareness';
-import { api, ApiError } from './api';
+import { api, ApiError, registerEditSession } from './api';
 
 export const MESSAGE_YJS_SYNC = 0;
 export const MESSAGE_YJS_AWARENESS = 1;
@@ -26,6 +26,9 @@ export interface CollabProviderOptions {
     displayName: string;
     color?: string;
   };
+  onAuthorized?: (at: number) => void;
+  onView?: (doc: Y.Doc, editable: boolean) => void;
+  onConfirmed?: (bytes: Uint8Array) => void;
   onStatusChange?: (status: CollabProviderStatus) => void;
   onPersistenceChange?: (state: PersistenceState, details?: { error?: string }) => void;
   onError?: (error: Error) => void;
@@ -36,13 +39,22 @@ export interface CollabProviderOptions {
 export class CollabProvider {
   public readonly workspaceId: string;
   public readonly documentId: string;
-  public readonly doc: Y.Doc;
-  public readonly awareness: awarenessProtocol.Awareness;
+  public doc: Y.Doc;
+  public awareness: awarenessProtocol.Awareness;
   public status: CollabProviderStatus = 'disconnected';
   public persistenceState: PersistenceState = 'persisted';
 
+  private opened = false;
+  private attempt = 0;
+  private unconfirmed = false;
+  public get canEdit() {
+    return !this.isDestroyed && this.status === 'connected' && !!this.releaseEditSession && this.ws?.readyState === WebSocket.OPEN;
+  }
+  public get interrupted() { return this.unconfirmed; }
+
   private collabUrl: string;
   private ws: WebSocket | null = null;
+  private releaseEditSession?: () => void;
   private isDestroyed = false;
   private onStatusChange?: (status: CollabProviderStatus) => void;
   private onPersistenceChange?: (state: PersistenceState, details?: { error?: string }) => void;
@@ -50,7 +62,8 @@ export class CollabProvider {
 
   private localEditRev = 0;
   private acknowledgedLocalRev = 0;
-  private seqToLocalRev = new Map<number, number>();
+  private pendingSaves = new Set<number>();
+  private committedGeneration = 0;
   private latestPersistedSeq = 0;
   private latestErrorSeq = 0;
 
@@ -59,7 +72,7 @@ export class CollabProvider {
   private initialBackoffMs: number;
   private maxBackoffMs: number;
 
-  constructor(options: CollabProviderOptions) {
+  constructor(private readonly options: CollabProviderOptions) {
     this.workspaceId = options.workspaceId;
     this.documentId = options.documentId;
     this.doc = options.doc;
@@ -126,7 +139,7 @@ export class CollabProvider {
   }
 
   public requestPersistenceFlush(): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+    if (this.canEdit && this.ws) {
       try {
         const encoder = encoding.createEncoder();
         encoding.writeVarUint(encoder, MESSAGE_PERSISTENCE);
@@ -142,11 +155,12 @@ export class CollabProvider {
       this.localEditRev += 1;
       this.updatePersistenceState('editing');
     }
-    if (origin !== this && this.ws && this.ws.readyState === WebSocket.OPEN) {
+    if (origin !== this && this.canEdit && this.ws) {
       try {
         const encoder = encoding.createEncoder();
         encoding.writeVarUint(encoder, MESSAGE_YJS_SYNC);
         syncProtocol.writeUpdate(encoder, update);
+        encoding.writeVarUint(encoder, this.localEditRev);
         this.ws.send(encoding.toUint8Array(encoder));
       } catch (err) {
         console.error('[CollabProvider] Failed to send document update over WebSocket:', err);
@@ -192,6 +206,27 @@ export class CollabProvider {
     }, delay);
   }
 
+  private closed(socket: WebSocket) {
+    if (this.ws !== socket) return;
+    this.releaseEditSession?.();
+    this.releaseEditSession = undefined;
+    this.unconfirmed ||= this.isDirty;
+    this.ws = null;
+    if (!this.isDestroyed) {
+      this.updateStatus('disconnected');
+      this.scheduleReconnect();
+    }
+  }
+
+  public disconnect() {
+    this.attempt++;
+    const socket = this.ws;
+    if (socket) {
+      socket.close();
+      this.closed(socket);
+    } else if (!this.isDestroyed) this.scheduleReconnect();
+  }
+
   public async connect(): Promise<void> {
     if (
       this.isDestroyed ||
@@ -205,14 +240,32 @@ export class CollabProvider {
       this.reconnectTimeout = null;
     }
 
-    this.seqToLocalRev.clear();
+    this.pendingSaves.clear();
+    this.committedGeneration = 0;
+    this.latestPersistedSeq = 0;
     this.updateStatus('connecting');
 
+    const attempt = ++this.attempt;
     try {
       // 1. Acquire fresh opaque single-use ticket via API
+      const requested = Date.now();
       const { ticket } = await api.requestWsTicket(this.workspaceId, this.documentId);
 
-      if (this.isDestroyed) return;
+      if (this.isDestroyed || attempt !== this.attempt) return;
+      this.options.onAuthorized?.(requested);
+      if (this.opened || this.doc.store.clients.size) {
+        this.doc.off('update', this.handleDocUpdate);
+        this.awareness.off('update', this.handleAwarenessUpdate);
+        this.awareness.destroy();
+        if (this.doc !== this.options.doc) this.doc.destroy();
+        this.doc = new Y.Doc();
+        this.awareness = new awarenessProtocol.Awareness(this.doc);
+        this.doc.on('update', this.handleDocUpdate);
+        this.awareness.on('update', this.handleAwarenessUpdate);
+        if (this.options.user) this.setUser(this.options.user);
+        this.localEditRev = this.acknowledgedLocalRev = 0;
+      }
+      this.opened = true;
 
       // 2. Format WebSocket URL correctly using scheme substitution
       let wsBase = this.collabUrl;
@@ -227,26 +280,29 @@ export class CollabProvider {
 
       // Remove trailing slash if present
       wsBase = wsBase.replace(/\/$/, '');
-      const wsUrl = `${wsBase}/ws/doc/${encodeURIComponent(this.documentId)}?ticket=${encodeURIComponent(ticket)}`;
+      const wsUrl = `${wsBase}/ws/doc/${encodeURIComponent(this.documentId)}?ticket=${encodeURIComponent(ticket)}&persistence=1`;
 
       const ws = new WebSocket(wsUrl);
       ws.binaryType = 'arraybuffer';
       this.ws = ws;
 
       ws.onopen = () => {
-        if (this.isDestroyed) {
+        if (this.isDestroyed || this.ws !== ws) {
           ws.close();
           return;
         }
 
         // Reset exponential backoff on successful connection
         this.currentBackoffMs = this.initialBackoffMs;
-        this.updateStatus('connected');
+        if (!this.isDirty) this.updatePersistenceState('delayed');
+
 
         // Send initial SyncStep1 to server
         const encoderSync = encoding.createEncoder();
         encoding.writeVarUint(encoderSync, MESSAGE_YJS_SYNC);
-        syncProtocol.writeSyncStep1(encoderSync, this.doc);
+        // Always ask for the entire authoritative document.
+        encoding.writeVarUint(encoderSync, syncProtocol.messageYjsSyncStep1);
+        encoding.writeVarUint8Array(encoderSync, Uint8Array.of(0));
         ws.send(encoding.toUint8Array(encoderSync));
 
         // Send initial local awareness state to server
@@ -260,7 +316,7 @@ export class CollabProvider {
       };
 
       ws.onmessage = (event: MessageEvent) => {
-        if (this.isDestroyed) return;
+        if (this.isDestroyed || this.ws !== ws) return;
 
         let buf: Uint8Array;
         if (event.data instanceof ArrayBuffer) {
@@ -281,11 +337,28 @@ export class CollabProvider {
             const encoder = encoding.createEncoder();
             encoding.writeVarUint(encoder, MESSAGE_YJS_SYNC);
 
-            // Process sync message and apply changes to Y.Doc with origin set to this provider
-            syncProtocol.readSyncMessage(decoder, encoder, this.doc, this);
-
-            if (encoding.length(encoder) > 1 && ws.readyState === WebSocket.OPEN) {
+            const step = decoding.readVarUint(decoder);
+            if (step === syncProtocol.messageYjsSyncStep1) {
+              // Never answer with cached or disconnected client state.
+              encoding.writeVarUint(encoder, syncProtocol.messageYjsSyncStep2);
+              encoding.writeVarUint8Array(encoder, Uint8Array.of(0, 0));
+              encoding.writeVarUint(encoder, 0);
               ws.send(encoding.toUint8Array(encoder));
+            } else if (step === syncProtocol.messageYjsSyncStep2 || step === syncProtocol.messageYjsUpdate) {
+              const bytes = decoding.readVarUint8Array(decoder);
+              Y.applyUpdate(this.doc, bytes, this);
+              if (step === syncProtocol.messageYjsSyncStep2 && this.status !== 'connected') {
+                this.updateStatus('connected');
+                this.options.onView?.(this.doc, false);
+                this.options.onConfirmed?.(bytes);
+              }
+            }
+          } else if (messageType === 3) {
+            const handle = decoding.readVarString(decoder);
+            if (this.status === 'connected' && ws.readyState === WebSocket.OPEN && /^[a-f0-9]{64}$/.test(handle)) {
+              this.releaseEditSession?.();
+              this.releaseEditSession = registerEditSession(this.workspaceId, this.documentId, handle);
+              this.options.onView?.(this.doc, true);
             }
           } else if (messageType === MESSAGE_YJS_AWARENESS) {
             const awarenessUpdate = decoding.readVarUint8Array(decoder);
@@ -295,33 +368,28 @@ export class CollabProvider {
             const seq = decoding.readVarUint(decoder);
 
             if (status === PERSISTENCE_STATUS_PERSISTING) {
-              // Map this exact sequence to the local edit revision that existed when this persistence operation started
-              this.seqToLocalRev.set(seq, this.localEditRev);
+              if (seq < this.latestPersistedSeq) return;
+              this.pendingSaves.add(seq);
               this.updatePersistenceState('saving');
             } else if (status === PERSISTENCE_STATUS_PERSISTED) {
-              // Retrieve the revision captured when sequence `seq` was initiated
-              const capturedRev = this.seqToLocalRev.get(seq) ?? this.acknowledgedLocalRev;
-              this.acknowledgedLocalRev = Math.max(this.acknowledgedLocalRev, capturedRev);
-              this.latestPersistedSeq = Math.max(this.latestPersistedSeq, seq);
-
-              // Clean up mapped sequences <= seq
-              const seqsToDelete: number[] = [];
-              this.seqToLocalRev.forEach((_rev, s) => {
-                if (s <= seq) {
-                  seqsToDelete.push(s);
-                }
+              // Older servers can report room status but cannot prove local update inclusion.
+              if (decoding.hasContent(decoder)) {
+                const revision = decoding.readVarUint(decoder);
+                const generation = decoding.readVarUint(decoder);
+                if (generation < this.committedGeneration || revision > this.localEditRev) return;
+                this.committedGeneration = generation;
+                if (generation > 0) this.acknowledgedLocalRev = Math.max(this.acknowledgedLocalRev, revision);
+              }
+              if (seq < this.latestPersistedSeq) return;
+              this.latestPersistedSeq = seq;
+              this.pendingSaves.forEach(pending => {
+                if (pending <= seq) this.pendingSaves.delete(pending);
               });
-              for (let i = 0; i < seqsToDelete.length; i++) {
-                this.seqToLocalRev.delete(seqsToDelete[i]);
+              if (!this.isDirty && this.status === 'connected' && this.committedGeneration > 0) {
+                if (this.acknowledgedLocalRev > 0) this.unconfirmed = false;
+                this.options.onConfirmed?.(Y.encodeStateAsUpdate(this.doc));
               }
-
-              // Only transition to 'persisted' if all local edits up to the current revision have been acknowledged
-              if (this.localEditRev <= this.acknowledgedLocalRev) {
-                this.updatePersistenceState('persisted');
-              } else {
-                // Newer local edits occurred during or after this sequence; remain editing/dirty
-                this.updatePersistenceState('editing');
-              }
+              this.updatePersistenceState(this.isDirty ? 'editing' : this.unconfirmed ? 'error' : 'persisted');
             } else if (status === PERSISTENCE_STATUS_ERROR) {
               let errorMsg = 'Failed to persist document snapshot';
               try {
@@ -332,13 +400,13 @@ export class CollabProvider {
                 // Ignore decoding error
               }
 
-              this.seqToLocalRev.delete(seq);
+              this.pendingSaves.delete(seq);
 
               // Stale error guard: an old failure must NOT overwrite a newer successful persistence state
               // or overwrite an in-flight persistence operation for a newer revision.
               const hasNewerPersisted = seq < this.latestPersistedSeq;
               let hasNewerInFlight = false;
-              this.seqToLocalRev.forEach((_rev, s) => {
+              this.pendingSaves.forEach(s => {
                 if (s > seq) {
                   hasNewerInFlight = true;
                 }
@@ -356,22 +424,16 @@ export class CollabProvider {
       };
 
       ws.onerror = () => {
-        if (this.isDestroyed) return;
+        if (this.isDestroyed || this.ws !== ws) return;
         const err = new Error('WebSocket connection error');
         if (this.onError) {
           this.onError(err);
         }
       };
 
-      ws.onclose = () => {
-        this.ws = null;
-        if (!this.isDestroyed) {
-          this.updateStatus('disconnected');
-          this.scheduleReconnect();
-        }
-      };
+      ws.onclose = () => this.closed(ws);
     } catch (err) {
-      if (this.isDestroyed) return;
+      if (this.isDestroyed || this.attempt !== attempt) return;
       const error = err instanceof Error ? err : new Error(String(err));
 
       if (this.onError) {
@@ -395,6 +457,7 @@ export class CollabProvider {
   public destroy(): void {
     if (this.isDestroyed) return;
     this.isDestroyed = true;
+    this.releaseEditSession?.();
 
     if (this.reconnectTimeout) {
       clearTimeout(this.reconnectTimeout);
@@ -411,6 +474,8 @@ export class CollabProvider {
       // Ignore awareness destruction errors
     }
 
+    if (this.doc !== this.options.doc) this.doc.destroy();
+
     if (this.ws) {
       this.ws.onopen = null;
       this.ws.onmessage = null;
@@ -422,10 +487,10 @@ export class CollabProvider {
       this.ws = null;
     }
 
-    this.seqToLocalRev.clear();
+    this.pendingSaves.clear();
+    this.committedGeneration = 0;
     this.latestPersistedSeq = 0;
     this.latestErrorSeq = 0;
     this.updateStatus('disconnected');
   }
 }
-

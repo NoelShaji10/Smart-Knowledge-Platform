@@ -2,13 +2,32 @@ import crypto from 'crypto';
 import jwt, { JwtPayload } from 'jsonwebtoken';
 import { Kysely, sql } from 'kysely';
 import { getEnv } from '@knowledge/config';
-import { Database, withSystemContext } from '@knowledge/database';
+import { Database, withSystemContext, emitAuditEvent } from '@knowledge/database';
 
 export class TokenReuseError extends Error {
   constructor(message = 'Refresh token reuse detected') {
     super(message);
     this.name = 'TokenReuseError';
   }
+}
+
+export function logoutSession(
+  rawToken: string,
+  scope: 'current' | 'all',
+  context: { ipAddress?: string; userAgent?: string },
+) {
+  return withSystemContext(async db => {
+    const info = await revokeRefreshTokenByRaw(db, rawToken);
+    if (!info) return false;
+    if (scope === 'all') await revokeAllUserTokens(db, info.userId);
+    await emitAuditEvent(db, {
+      workspaceId: null, actorId: info.userId, action: 'auth.logout',
+      resourceType: 'session', resourceId: scope === 'all' ? info.userId : info.familyId,
+      metadata: scope === 'all' ? { scope } : undefined,
+      ipAddress: context.ipAddress, userAgent: context.userAgent,
+    });
+    return true;
+  });
 }
 
 export interface WorkspaceClaim {
@@ -67,7 +86,7 @@ export async function issueRefreshToken(
         expires_at: expiresAt,
       })
       .execute();
-  });
+  }, db);
 
   return { rawToken, familyId, expiresAt };
 }
@@ -75,6 +94,7 @@ export async function issueRefreshToken(
 export async function rotateRefreshToken(
   dbOrToken: Kysely<Database> | string,
   oldRawToken?: string,
+  auditContext?: { ipAddress?: string; userAgent?: string },
 ): Promise<{ accessToken: string; rawRefreshToken: string; expiresAt: Date }> {
   const tokenToUse = typeof dbOrToken === 'string' ? dbOrToken : oldRawToken!;
   const oldHash = hashToken(tokenToUse);
@@ -100,6 +120,10 @@ export async function rotateRefreshToken(
         .where('family_id', '=', tokenRow.family_id)
         .execute();
 
+      await emitAuditEvent(systemDb, {
+        ...auditContext, workspaceId: null, actorId: tokenRow.user_id, action: 'auth.token.reuse_detected',
+        resourceType: 'session', resourceId: tokenRow.family_id,
+      });
       return { reuse: true };
     }
 
@@ -155,6 +179,10 @@ export async function rotateRefreshToken(
       memberships,
     );
 
+    await emitAuditEvent(systemDb, {
+      ...auditContext, workspaceId: null, actorId: user.id, action: 'auth.token.refreshed',
+      resourceType: 'session', resourceId: tokenRow.family_id,
+    });
     return {
       accessToken,
       rawRefreshToken: rawToken,
@@ -180,7 +208,7 @@ export async function revokeTokenFamily(dbOrFamilyId: Kysely<Database> | string,
       .where('family_id', '=', targetFamilyId)
       .where('revoked_at', 'is', null)
       .execute();
-  });
+  }, typeof dbOrFamilyId === 'string' ? undefined : dbOrFamilyId);
 }
 
 export async function revokeAllUserTokens(dbOrUserId: Kysely<Database> | string, userId?: string): Promise<void> {
@@ -192,7 +220,7 @@ export async function revokeAllUserTokens(dbOrUserId: Kysely<Database> | string,
       .where('user_id', '=', targetUserId)
       .where('revoked_at', 'is', null)
       .execute();
-  });
+  }, typeof dbOrUserId === 'string' ? undefined : dbOrUserId);
 }
 
 export async function revokeRefreshTokenByRaw(
@@ -207,6 +235,7 @@ export async function revokeRefreshTokenByRaw(
       .selectFrom('refresh_tokens')
       .where('token_hash', '=', tokenHash)
       .select(['id', 'user_id', 'family_id', 'revoked_at'])
+      .forUpdate()
       .executeTakeFirst();
 
     if (!tokenRow) return null;
@@ -216,5 +245,5 @@ export async function revokeRefreshTokenByRaw(
     }
 
     return { userId: tokenRow.user_id, familyId: tokenRow.family_id };
-  });
+  }, typeof dbOrToken === 'string' ? undefined : dbOrToken);
 }

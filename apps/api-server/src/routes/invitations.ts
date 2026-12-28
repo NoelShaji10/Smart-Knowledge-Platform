@@ -1,3 +1,4 @@
+import { notifyAccessChange } from '@knowledge/redis';
 import { Router, Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { getEnv } from '@knowledge/config';
@@ -274,6 +275,7 @@ invitationRouter.post(
         userAgent: req.get('user-agent'),
       });
 
+      if (result.status === 'accepted') notifyAccessChange(result.workspaceId);
       res.json({
         status: result.status,
         workspaceId: result.workspaceId,

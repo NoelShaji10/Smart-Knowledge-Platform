@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { Kysely } from 'kysely';
-import { Database, withSystemContext } from '@knowledge/database';
+import { Database, withSystemContext, emitAuditEvent } from '@knowledge/database';
 import { hashToken } from './tokens';
 
 export class InvalidVerificationTokenError extends Error {
@@ -128,6 +128,10 @@ export async function createEmailVerificationChallenge(
       .returning(['sequence_number'])
       .executeTakeFirst();
 
+    await emitAuditEvent(sysDb, {
+      workspaceId: null, actorId: userId, action: 'auth.email.verification_requested',
+      resourceType: 'user', resourceId: userId,
+    });
     return {
       rawToken,
       tokenHash,
@@ -245,6 +249,10 @@ export async function verifyEmailToken(
       throw new InvalidVerificationTokenError('User associated with verification token not found');
     }
 
+    await emitAuditEvent(sysDb, {
+      workspaceId: null, actorId: updatedUser.id, action: 'auth.email.verified',
+      resourceType: 'user', resourceId: updatedUser.id,
+    });
     return {
       userId: updatedUser.id,
       email: updatedUser.email,

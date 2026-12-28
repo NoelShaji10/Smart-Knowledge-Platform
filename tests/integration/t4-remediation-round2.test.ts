@@ -144,6 +144,8 @@ describe('Phase 5 T4 Remediation Round 3: Adversarial Concurrency & Fencing Test
               return null;
             }
             if (table === 'document_versions') {
+              const operation = whereFilters.find(f => f.arg1 === 'operation_id');
+              if (operation) return dbVersions.find(v => v.operation_id === operation.val);
               if (whereFilters.some((f) => f.arg1 === 'version_number')) {
                 const verNum = whereFilters.find((f) => f.arg1 === 'version_number')?.val;
                 return dbVersions.find((v) => v.version_number === verNum) || null;
@@ -199,7 +201,7 @@ describe('Phase 5 T4 Remediation Round 3: Adversarial Concurrency & Fencing Test
               table === 'documents' &&
               throwOnRecoveryPointerUpdate &&
               sets.snapshot_key &&
-              !sets.snapshot_version
+              sets.recovery_generation
             ) {
               throw new Error('PostgreSQL connection dropped during recovery pointer update');
             }
@@ -427,9 +429,13 @@ describe('Phase 5 T4 Remediation Round 3: Adversarial Concurrency & Fencing Test
     }));
 
     const mockScopedDb: any = {
+      userId,
       execute: async (fn: any) => await database.withSystemContext(fn),
     };
 
+    await expect(createVersionCheckpoint(mockScopedDb, workspaceId, docId, 'other-actor'))
+      .rejects.toMatchObject({ status: 403 });
+    expect(fetch).not.toHaveBeenCalled();
     await expect(
       createVersionCheckpoint(mockScopedDb, workspaceId, docId, userId, 'manual')
     ).rejects.toThrow(/Collab server timed out during version checkpoint/);
@@ -564,6 +570,8 @@ describe('Phase 5 T4 Remediation Round 3: Adversarial Concurrency & Fencing Test
 
     const mockWs: any = {
       readyState: 1,
+      send: vi.fn(),
+      terminate: vi.fn(),
       close: (code: number, reason: string) => {
         if (code === 4009) {
           evicted = true;
@@ -587,6 +595,8 @@ describe('Phase 5 T4 Remediation Round 3: Adversarial Concurrency & Fencing Test
 
     await expect(queueRoomPersistence(room)).rejects.toThrow(LockLostError);
 
+    expect(mockWs.send).toHaveBeenCalled();
+    expect(mockWs.terminate).not.toHaveBeenCalled();
     expect(evicted).toBe(true);
     expect(getRoom(docId)).toBeUndefined();
   });
@@ -651,12 +661,15 @@ describe('Phase 5 T4 Remediation Round 3: Adversarial Concurrency & Fencing Test
       'MinIO storage connection timeout during session end'
     );
 
-    // Safe cleanup invariant: in-memory room is cleaned up
-    expect(getRoom(docId)).toBeUndefined();
+    expect(getRoom(docId)).toBe(room);
+    expect(room.doc.getText('default').toString()).toContain('Unsaved session text');
 
     // Invariant: No fake version was committed
     expect(dbDocRow.snapshot_version).toBe(1);
     expect(dbVersions.length).toBe(1);
+    await vi.waitFor(() => expect(getRoom(docId)).toBeUndefined(), { timeout: 3000 });
+    expect(dbVersions).toHaveLength(2);
+    expect(dbVersions[1].trigger).toBe('session_end');
   });
 
   // =========================================================================

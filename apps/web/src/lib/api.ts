@@ -1,3 +1,4 @@
+import { setReadSession, sessionFromToken, activeAccount, invalidate } from './read-cache';
 export interface User {
   id: string;
   email: string;
@@ -118,6 +119,17 @@ export class ApiError extends Error {
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || '';
 
+// Memory only. Never include a session handle in a URL or persisted document.
+const editHandles = new Map<string, string>();
+export function registerEditSession(workspaceId: string, documentId: string, handle: string) {
+  const key = workspaceId + '/' + documentId;
+  editHandles.set(key, handle);
+  return () => {
+    if (editHandles.get(key) === handle) editHandles.delete(key);
+  };
+}
+
+let sessionEpoch = 0;
 let inMemoryAccessToken: string | null = null;
 let refreshPromise: Promise<string> | null = null;
 let authStateListeners: Array<() => void> = [];
@@ -127,7 +139,18 @@ export function getAccessToken(): string | null {
 }
 
 export function setAccessToken(token: string | null): void {
+  const before = sessionFromToken(inMemoryAccessToken);
+  const after = sessionFromToken(token);
+  if (!token || before?.account !== after?.account) {
+    sessionEpoch++;
+    editHandles.clear();
+    refreshPromise = null;
+  }
   inMemoryAccessToken = token;
+  setReadSession(token, () => {
+    setAccessToken(null);
+    notifyAuthFailure();
+  });
 }
 
 export function onAuthFailure(listener: () => void): () => void {
@@ -156,6 +179,7 @@ export async function refreshAccessTokenSingleFlight(): Promise<string> {
     return refreshPromise;
   }
 
+  const epoch = sessionEpoch;
   refreshPromise = (async () => {
     try {
       let res: Response;
@@ -181,20 +205,26 @@ export async function refreshAccessTokenSingleFlight(): Promise<string> {
       }
 
       const data: RefreshResponse = await res.json();
+      if (epoch !== sessionEpoch) throw new ApiError('Session changed', 401);
+      const account = activeAccount();
+      if (account && sessionFromToken(data.accessToken)?.account !== account) {
+        throw new ApiError('Account changed', 401);
+      }
       setAccessToken(data.accessToken);
       return data.accessToken;
     } catch (error) {
+      if (epoch !== sessionEpoch) throw error;
       setAccessToken(null);
       if (error instanceof ApiError && error.status === 401) {
         notifyAuthFailure();
       }
       throw error;
-    } finally {
-      refreshPromise = null;
     }
   })();
 
-  return refreshPromise;
+  const flight = refreshPromise;
+  try { return await flight; }
+  finally { if (refreshPromise === flight) refreshPromise = null; }
 }
 
 export interface ApiRequestOptions extends RequestInit {
@@ -259,6 +289,7 @@ export async function apiRequest<T>(
   options: ApiRequestOptions = {},
   isRetry = false,
 ): Promise<T> {
+  const requestEpoch = sessionEpoch;
   const url = `${API_BASE_URL}${endpoint}`;
   const headers = new Headers(options.headers || {});
 
@@ -320,6 +351,13 @@ export async function apiRequest<T>(
     if (options.signal) {
       options.signal.removeEventListener('abort', onExternalAbort);
     }
+  }
+
+  if (requestEpoch !== sessionEpoch) throw new ApiError('Session changed', 401);
+  const denied = endpoint.match(/^\/api\/v1\/workspaces\/([^/?]+)(?:\/documents(?:\/([^/?]+))?)?(?:\?|$)/);
+  if (denied && (response.status === 403 || response.status === 404) && (options.method || 'GET') === 'GET') {
+    const account = activeAccount();
+    if (account) invalidate({ account, workspace: denied[1], document: denied[2] });
   }
 
   if (response.status === 401 && !isRetry && endpoint !== '/api/v1/auth/refresh' && endpoint !== '/api/v1/auth/login') {
@@ -580,11 +618,16 @@ export const api = {
       signal: options?.signal,
     }),
 
-  updateDocument: (workspaceId: string, documentId: string, data: { title?: string; contentText?: string }) =>
-    apiRequest<{ document: Document }>(`/api/v1/workspaces/${workspaceId}/documents/${documentId}`, {
+  updateDocument: (workspaceId: string, documentId: string, data: { title?: string; contentText?: string }) => {
+    const handle = editHandles.get(workspaceId + '/' + documentId);
+    if (!handle) return Promise.reject(new ApiError('Connect to the document before editing', 403));
+    return apiRequest<{ document: Document }>(`/api/v1/workspaces/${workspaceId}/documents/${documentId}`, {
       method: 'PATCH',
+      headers: handle ? { 'X-Edit-Session': handle } : undefined,
+      redirect: 'error',
       body: JSON.stringify(data),
-    }),
+    });
+  },
 
   moveDocument: (workspaceId: string, documentId: string, parentId: string | null) =>
     apiRequest<{ document: Document }>(`/api/v1/workspaces/${workspaceId}/documents/${documentId}/move`, {

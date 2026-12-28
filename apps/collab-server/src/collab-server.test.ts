@@ -22,6 +22,8 @@ import {
   PERSISTENCE_STATUS_PERSISTING,
   PERSISTENCE_STATUS_ERROR,
   flushRoomPersistence,
+  sendCurrentPersistence,
+  admissionBlocked,
 } from './room-manager';
 import * as storage from '@knowledge/storage';
 import * as database from '@knowledge/database';
@@ -51,7 +53,7 @@ class MockWebSocket extends EventEmitter {
 describe('T1, T2 & T5: Collab Server Yjs Sync, Room Manager & Viewer Write Enforcement Integration', () => {
   beforeEach(() => {
     clearAllRooms();
-    vi.spyOn(database, 'withSystemContext').mockImplementation(async () => null);
+    vi.spyOn(database, 'withSystemContext').mockResolvedValue({ fencing_token: 0, content_text: '' });
     vi.spyOn(storage, 'loadRecoverySnapshot').mockResolvedValue(null);
     vi.spyOn(storage, 'loadRecoverySnapshotWithMetadata').mockResolvedValue(null);
     vi.spyOn(storage, 'loadVersionSnapshot').mockResolvedValue(null);
@@ -76,6 +78,81 @@ describe('T1, T2 & T5: Collab Server Yjs Sync, Room Manager & Viewer Write Enfor
   });
 
   describe('Room Lifecycle & Isolation', () => {
+    it('closes a viewer-only room without writing history or blocking drain on an archived document', async () => {
+      const room = await getOrCreateRoom(crypto.randomUUID());
+      const viewer: ClientConnection = {
+        id: 'viewer', ws: new MockWebSocket() as unknown as WebSocket, userId: 'reader', workspaceId: 'w',
+        documentId: room.documentId, canEdit: false, effectiveRole: 'viewer',
+      };
+      addConnectionToRoom(room, viewer);
+      removeConnectionFromRoom(room, viewer);
+      await removeRoomIfEmpty(room.documentId);
+      expect(getRoom(room.documentId)).toBeUndefined();
+      expect(snapshotService.createVersionCheckpointOnSessionEnd).not.toHaveBeenCalled();
+    });
+
+    it('rejects new rooms under heap pressure without destroying dirty rooms', async () => {
+      const room = await getOrCreateRoom(crypto.randomUUID());
+      room.doc.getText('default').insert(0, 'Keep');
+      const usage = process.memoryUsage();
+      const memory = vi.spyOn(process, 'memoryUsage').mockReturnValue({ ...usage, heapUsed: Number.MAX_SAFE_INTEGER });
+      try {
+        expect(admissionBlocked()).toBe(true);
+        await expect(getOrCreateRoom(crypto.randomUUID())).rejects.toThrow('Room admission paused');
+        expect(getRoom(room.documentId)).toBe(room);
+        expect(room.doc.getText('default').toString()).toBe('Keep');
+      } finally {
+        memory.mockRestore();
+      }
+    });
+
+    it('reports pending and failed saves on admission even without a debounce timer', async () => {
+      const room = await getOrCreateRoom(crypto.randomUUID());
+      const ws = new MockWebSocket();
+      const conn: ClientConnection = {
+        id: 'joining', ws: ws as unknown as WebSocket, userId: 'u', workspaceId: 'w',
+        documentId: room.documentId, canEdit: true, effectiveRole: 'editor',
+      };
+      room.docSeq = 1;
+      sendCurrentPersistence(room, conn);
+      room.failed = true;
+      sendCurrentPersistence(room, conn);
+      expect(ws.sentData.map(packet => packet[1])).toEqual([PERSISTENCE_STATUS_PERSISTING, PERSISTENCE_STATUS_ERROR]);
+    });
+
+    it('captures per-peer revisions before upload, including a later deletion-only update', async () => {
+      const room = await getOrCreateRoom(crypto.randomUUID());
+      const ws = new MockWebSocket();
+      const first: ClientConnection = {
+        id: 'first', ws: ws as unknown as WebSocket, userId: 'u', workspaceId: 'w',
+        documentId: room.documentId, canEdit: true, effectiveRole: 'editor', revisionAcks: true,
+      };
+      const second = { ...first, id: 'second', ws: new MockWebSocket() as unknown as WebSocket };
+      addConnectionToRoom(room, first);
+      addConnectionToRoom(room, second);
+      const local = new Y.Doc();
+      let revision = 0;
+      local.on('update', (update: Uint8Array) => {
+        const enc = encoding.createEncoder();
+        encoding.writeVarUint(enc, MESSAGE_YJS_SYNC);
+        syncProtocol.writeUpdate(enc, update);
+        encoding.writeVarUint(enc, ++revision);
+        handleIncomingMessage(first, room, Buffer.from(encoding.toUint8Array(enc)));
+      });
+      local.getText('default').insert(0, 'A');
+      vi.mocked(snapshotService.persistRecoverySnapshot).mockImplementationOnce(async () => {
+        local.getText('default').delete(0, 1);
+      });
+      await flushRoomPersistence(room);
+      expect(first.committedRevision).toBe(1);
+      expect(first.acceptedRevision).toBe(2);
+      expect(second.committedRevision).toBe(0);
+      await flushRoomPersistence(room);
+      expect(first.committedRevision).toBe(2);
+      expect(room.doc.getText('default').toString()).toBe('');
+      local.destroy();
+    });
+
     it('creates a room and retrieves the same room for the same document ID', async () => {
       const room1 = await getOrCreateRoom('00000000-0000-0000-0000-000000000101');
       const room2 = await getOrCreateRoom('00000000-0000-0000-0000-000000000101');
@@ -407,6 +484,8 @@ describe('T1, T2 & T5: Collab Server Yjs Sync, Room Manager & Viewer Write Enfor
         '00000000-0000-0000-0000-000000000120',
         room.doc,
         expect.anything(),
+        undefined,
+        undefined, // Direct Y.Doc mutation has no authenticated writer.
       );
       vi.useRealTimers();
     });

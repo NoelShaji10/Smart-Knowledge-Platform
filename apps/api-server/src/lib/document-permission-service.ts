@@ -1,4 +1,6 @@
-import { ScopedDb } from '@knowledge/database';
+import { emitAuditEvent } from './audit';
+import { AppError } from '../middleware/error-handler';
+import { ScopedDb, documentAccess } from '@knowledge/database';
 import { sql } from 'kysely';
 import { WorkspaceRole, DocumentRole } from '@knowledge/types';
 
@@ -28,160 +30,14 @@ export async function getEffectiveDocumentRole(
   documentId: string,
   userId: string,
 ): Promise<EffectiveDocumentRoleResult | null> {
-  return scopedDb.execute(async (db) => {
-    // 1. Verify document exists in workspace
-    const doc = await db
-      .selectFrom('documents')
-      .where('id', '=', documentId)
-      .where('workspace_id', '=', workspaceId)
-      .select(['id', 'created_by'])
-      .executeTakeFirst();
-
-    let isDeniedByOverride = false;
-    if (!doc) {
-      // Under PostgreSQL RLS, documents_select_policy hides the row if user has explicit role='none'.
-      // Check if user has an override with role='none' and verify workspace via SECURITY DEFINER helper.
-      const override = await db
-        .selectFrom('document_permissions')
-        .where('document_id', '=', documentId)
-        .where('user_id', '=', userId)
-        .select(['role'])
-        .executeTakeFirst();
-
-      if (override?.role === 'none') {
-        const wsCheck = await sql<{ doc_ws_id: string | null }>`SELECT get_document_workspace_id(${documentId}::uuid) AS doc_ws_id`.execute(db);
-        if (wsCheck.rows[0]?.doc_ws_id === workspaceId) {
-          isDeniedByOverride = true;
-        } else {
-          return null;
-        }
-      } else {
-        return null;
-      }
-    }
-
-    // 2. Verify workspace membership
-    const member = await db
-      .selectFrom('workspace_members')
-      .where('workspace_id', '=', workspaceId)
-      .where('user_id', '=', userId)
-      .select(['role'])
-      .executeTakeFirst();
-
-    if (!member) {
-      return null;
-    }
-
-    const wsRole = member.role as WorkspaceRole;
-
-    if (isDeniedByOverride) {
-      return {
-        workspaceRole: wsRole,
-        documentOverrideRole: 'none',
-        effectiveRole: 'none',
-        isDenied: true,
-        capabilities: {
-          canRead: false,
-          canEdit: false,
-          canMove: false,
-          canArchive: false,
-          canManagePermissions: false,
-        },
-      };
-    }
-
-    // 3. Query document-level permission override
-    const override = await db
-      .selectFrom('document_permissions')
-      .where('document_id', '=', documentId)
-      .where('user_id', '=', userId)
-      .select(['role'])
-      .executeTakeFirst();
-
-    const overrideRole = override ? (override.role as DocumentRole) : null;
-
-    // 4. Resolve capabilities
-    if (overrideRole === 'none') {
-      return {
-        workspaceRole: wsRole,
-        documentOverrideRole: 'none',
-        effectiveRole: 'none',
-        isDenied: true,
-        capabilities: {
-          canRead: false,
-          canEdit: false,
-          canMove: false,
-          canArchive: false,
-          canManagePermissions: false,
-        },
-      };
-    }
-
-    let canRead = false;
-    let canEdit = false;
-    let canMove = false;
-    let canArchive = false;
-    let canManagePermissions = false;
-
-    if (wsRole === 'owner' || wsRole === 'admin') {
-      canRead = true;
-      canEdit = true;
-      canMove = true;
-      canArchive = true;
-      canManagePermissions = true;
-    } else if (wsRole === 'editor') {
-      if (overrideRole === 'viewer') {
-        canRead = true;
-        canEdit = false;
-        canMove = false;
-        canArchive = false;
-        canManagePermissions = false;
-      } else {
-        // overrideRole === 'editor' or null
-        canRead = true;
-        canEdit = true;
-        canMove = true;
-        canArchive = false;
-        canManagePermissions = false;
-      }
-    } else if (wsRole === 'viewer') {
-      if (overrideRole === 'editor') {
-        canRead = true;
-        canEdit = true;
-        canMove = false;
-        canArchive = false;
-        canManagePermissions = false;
-      } else {
-        // overrideRole === 'viewer' or null
-        canRead = true;
-        canEdit = false;
-        canMove = false;
-        canArchive = false;
-        canManagePermissions = false;
-      }
-    }
-
-    const effectiveRole = overrideRole ? overrideRole : wsRole;
-
-    return {
-      workspaceRole: wsRole,
-      documentOverrideRole: overrideRole,
-      effectiveRole,
-      isDenied: false,
-      capabilities: {
-        canRead,
-        canEdit,
-        canMove,
-        canArchive,
-        canManagePermissions,
-      },
-    };
-  });
+  if (scopedDb.userId !== userId) return null;
+  return scopedDb.execute(async db =>
+    (await documentAccess(db, workspaceId, [documentId])).get(documentId) ?? null);
 }
 
 /**
   * Set or update a document-level permission override.
-  * Restricted strictly to Workspace Owner and Admin.
+  * Authorization is rechecked by RLS at the write.
   */
 export async function setDocumentPermission(
   scopedDb: ScopedDb,
@@ -192,31 +48,27 @@ export async function setDocumentPermission(
   actorUserId: string,
 ) {
   return scopedDb.execute(async (db) => {
-    // 1. Validate actor role
-    const actorRole = await getEffectiveDocumentRole(scopedDb, workspaceId, documentId, actorUserId);
-    if (!actorRole || (!actorRole.capabilities.canManagePermissions && actorRole.workspaceRole !== 'owner' && actorRole.workspaceRole !== 'admin')) {
-      throw new Error('Only workspace owners and admins can manage document permissions');
+    const actorRole = (await documentAccess(db, workspaceId, [documentId])).get(documentId);
+    if (actorUserId !== scopedDb.userId || !actorRole?.capabilities.canManagePermissions) {
+      throw new AppError('Document permission management denied', 403);
     }
+    const allowed = await sql<{ ok: boolean }>`SELECT public.may_set_document_role(
+      ${documentId}::uuid, ${targetUserId}::uuid) AS ok`.execute(db);
+    if (!allowed.rows[0]?.ok) throw new AppError('Document permission target denied', 403);
 
-    // 2. Validate target user is a member of workspace
-    const targetMember = await db
-      .selectFrom('workspace_members')
-      .where('workspace_id', '=', workspaceId)
-      .where('user_id', '=', targetUserId)
-      .select(['role'])
-      .executeTakeFirst();
-
-    if (!targetMember) {
-      throw new Error('Target user is not a member of this workspace');
-    }
-
-    // 3. Upsert document_permissions
+    // Upsert document_permissions
     const existing = await db
       .selectFrom('document_permissions')
       .where('document_id', '=', documentId)
       .where('user_id', '=', targetUserId)
       .select(['role'])
       .executeTakeFirst();
+
+    await emitAuditEvent(db, {
+      ...scopedDb.auditContext, workspaceId, actorId: actorUserId,
+      action: existing ? 'permission.changed' : 'permission.granted',
+      resourceType: 'document', resourceId: documentId, metadata: { targetUserId, role },
+    });
 
     if (existing) {
       return db
@@ -247,7 +99,7 @@ export async function setDocumentPermission(
 
 /**
   * Remove a document-level permission override.
-  * Restricted strictly to Workspace Owner and Admin.
+  * Authorization is rechecked by RLS at the write.
   */
 export async function removeDocumentPermission(
   scopedDb: ScopedDb,
@@ -257,19 +109,27 @@ export async function removeDocumentPermission(
   actorUserId: string,
 ) {
   return scopedDb.execute(async (db) => {
-    // 1. Validate actor role
-    const actorRole = await getEffectiveDocumentRole(scopedDb, workspaceId, documentId, actorUserId);
-    if (!actorRole || (!actorRole.capabilities.canManagePermissions && actorRole.workspaceRole !== 'owner' && actorRole.workspaceRole !== 'admin')) {
-      throw new Error('Only workspace owners and admins can manage document permissions');
+    const actorRole = (await documentAccess(db, workspaceId, [documentId])).get(documentId);
+    if (actorUserId !== scopedDb.userId || !actorRole?.capabilities.canManagePermissions) {
+      throw new AppError('Document permission management denied', 403);
     }
+    const allowed = await sql<{ ok: boolean }>`SELECT public.may_set_document_role(
+      ${documentId}::uuid, ${targetUserId}::uuid) AS ok`.execute(db);
+    if (!allowed.rows[0]?.ok) throw new AppError('Document permission target denied', 403);
 
     // 2. Delete override
-    await db
+    const deleted = await db
       .deleteFrom('document_permissions')
       .where('document_id', '=', documentId)
       .where('user_id', '=', targetUserId)
-      .execute();
+      .executeTakeFirst();
 
+    if (deleted.numDeletedRows > 0n) {
+      await emitAuditEvent(db, {
+        ...scopedDb.auditContext, workspaceId, actorId: actorUserId, action: 'permission.revoked',
+        resourceType: 'document', resourceId: documentId, metadata: { targetUserId },
+      });
+    }
     return { ok: true };
   });
 }
@@ -284,8 +144,8 @@ export async function getDocumentPermissions(
   actorUserId: string,
 ) {
   return scopedDb.execute(async (db) => {
-    const actorRole = await getEffectiveDocumentRole(scopedDb, workspaceId, documentId, actorUserId);
-    if (!actorRole || !actorRole.capabilities.canRead) {
+    const actorRole = (await documentAccess(db, workspaceId, [documentId])).get(documentId);
+    if (scopedDb.userId !== actorUserId || !actorRole?.capabilities.canManagePermissions) {
       throw new Error('Access denied to document');
     }
 

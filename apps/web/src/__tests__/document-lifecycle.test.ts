@@ -2,7 +2,7 @@
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { api, ApiError, Document, setAccessToken } from '../lib/api';
+import { api, ApiError, Document, registerEditSession, setAccessToken } from '../lib/api';
 import { DocumentEditor } from '../components/editor/DocumentEditor';
 
 // Configure act environment for React 18
@@ -23,9 +23,11 @@ vi.mock('@/components/ui', () => ({
   }),
 }));
 
+const stableProvider = { canEdit: true };
 vi.mock('@/hooks/useCollaboration', () => ({
   useCollaboration: () => ({
-    provider: null,
+    provider: stableProvider,
+    editable: true,
     yDoc: null,
     status: 'connected',
     error: null,
@@ -87,7 +89,7 @@ describe('Phase 5 T1 — Core Document Lifecycle Repair Tests', () => {
     expect(res.document.created_by).toBe('usr-real-1');
   });
 
-  it('3. Title rename persists via PATCH in non-collaborative mode', async () => {
+  it('3. Title rename persists via PATCH with a synchronized REST proof', async () => {
     const updatedDoc: Document = {
       id: 'doc-1',
       workspace_id: 'ws-1',
@@ -105,6 +107,7 @@ describe('Phase 5 T1 — Core Document Lifecycle Repair Tests', () => {
       json: async () => ({ document: updatedDoc }),
     });
 
+    registerEditSession('ws-1', 'doc-1', 'proof');
     const res = await api.updateDocument('ws-1', 'doc-1', {
       title: 'Updated Non-Collab Title',
       contentText: '<p>Content</p>',
@@ -138,6 +141,7 @@ describe('Phase 5 T1 — Core Document Lifecycle Repair Tests', () => {
       json: async () => ({ document: updatedDoc }),
     });
 
+    registerEditSession('ws-1', 'doc-1', 'proof');
     const res = await api.updateDocument('ws-1', 'doc-1', { title: 'Collaborative Title Edit' });
     expect(res.document.title).toBe('Collaborative Title Edit');
     expect(global.fetch).toHaveBeenCalledWith(

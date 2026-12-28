@@ -28,7 +28,9 @@ class MockWebSocket {
 
   constructor(public url: string) {
     setTimeout(() => {
-      if (this.onopen) this.onopen();
+      this.onopen?.();
+      this.onmessage?.({ data: Uint8Array.of(0,1,2,0,0).buffer });
+      this.onmessage?.({ data: Uint8Array.of(3,64,...Array(64).fill(97)).buffer });
     }, 0);
   }
 
@@ -55,6 +57,33 @@ describe('Phase 4 T3 & T4: Frontend Collaboration Provider & Awareness Integrati
   afterEach(() => {
     vi.restoreAllMocks();
     global.WebSocket = originalWebSocket;
+  });
+
+  it('sends the private edit proof only on matching PATCH requests until disconnect', async () => {
+    global.fetch = vi.fn().mockResolvedValue({ ok: true, status: 200,
+      json: async () => ({ ticket: 'test-ticket' }) });
+    const doc = new Y.Doc();
+    const provider = new CollabProvider({ workspaceId: 'w', documentId: 'd', doc });
+    await vi.waitFor(() => expect(provider.status).toBe('connected'));
+    const socket = (provider as unknown as { ws: MockWebSocket }).ws;
+    const handle = 'ab'.repeat(32);
+    const frame = encoding.createEncoder();
+    encoding.writeVarUint(frame, 3);
+    encoding.writeVarString(frame, handle);
+    socket.onmessage!({ data: encoding.toUint8Array(frame).buffer as ArrayBuffer });
+    async function header(id: string) {
+      await api.updateDocument('w', id, { title: 'edited' });
+      return new Headers(vi.mocked(fetch).mock.calls.at(-1)?.[1]?.headers).get('X-Edit-Session');
+    }
+    try {
+      expect(await header('d')).toBe(handle);
+      await expect(header('other')).rejects.toMatchObject({ status: 403 });
+      socket.close();
+      await expect(header('d')).rejects.toMatchObject({ status: 403 });
+    } finally {
+      provider.destroy();
+      doc.destroy();
+    }
   });
 
   describe('1. API Client — requestWsTicket', () => {
@@ -420,11 +449,16 @@ describe('Phase 4 T3 & T4: Frontend Collaboration Provider & Awareness Integrati
       status: number,
       seq: number,
       errorMessage?: string,
+      revision = seq,
     ) => {
       const enc = encoding.createEncoder();
       encoding.writeVarUint(enc, MESSAGE_PERSISTENCE);
       encoding.writeVarUint(enc, status);
       encoding.writeVarUint(enc, seq);
+      if (status === PERSISTENCE_STATUS_PERSISTED) {
+        encoding.writeVarUint(enc, revision);
+        encoding.writeVarUint(enc, seq);
+      }
       if (status === PERSISTENCE_STATUS_ERROR && errorMessage) {
         encoding.writeVarString(enc, errorMessage);
       }
@@ -461,6 +495,24 @@ describe('Phase 4 T3 & T4: Frontend Collaboration Provider & Awareness Integrati
 
       provider.destroy();
       doc.destroy();
+    });
+
+    it('does not acknowledge a deletion when another save starts after the deletion but excludes it', async () => {
+      global.fetch = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ ticket: 'ack' }) });
+      const doc = new Y.Doc();
+      const provider = new CollabProvider({ workspaceId: 'ws', documentId: 'ack', doc });
+      try {
+        await new Promise(r => setTimeout(r, 10));
+        doc.getText('default').insert(0, 'A');
+        doc.getText('default').delete(0, 1);
+        sendPersistencePacket(provider, PERSISTENCE_STATUS_PERSISTING, 1);
+        sendPersistencePacket(provider, PERSISTENCE_STATUS_PERSISTED, 1);
+        expect(provider.isDirty).toBe(true);
+        expect(provider.persistenceState).toBe('editing');
+      } finally {
+        provider.destroy();
+        doc.destroy();
+      }
     });
 
     it('Test A: Sequential persistence: edit A -> persist A -> persisted A -> saved', async () => {
@@ -839,7 +891,7 @@ describe('Phase 4 T3 & T4: Frontend Collaboration Provider & Awareness Integrati
       expect(provider.persistenceState).toBe('saving');
 
       // Send PERSISTED with sequence 42
-      sendPersistencePacket(provider, PERSISTENCE_STATUS_PERSISTED, 42);
+      sendPersistencePacket(provider, PERSISTENCE_STATUS_PERSISTED, 42, undefined, 1);
 
       // Client MUST track the actual sequence number
       expect(provider.getLatestPersistedSeq()).toBe(42);
@@ -889,4 +941,3 @@ describe('Phase 4 T3 & T4: Frontend Collaboration Provider & Awareness Integrati
     });
   });
 });
-

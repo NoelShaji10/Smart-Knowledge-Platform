@@ -1,3 +1,6 @@
+import { execFile } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
 import { describe, it, expect, beforeAll } from 'vitest';
 import request from 'supertest';
 import crypto from 'crypto';
@@ -135,3 +138,25 @@ describe('HIGH 3: WebSocket Connection Authorization Fail-Closed & Revalidation'
     expect(upgradeRes.status).toBe(403);
   });
 });
+
+it.each(['api-server', 'collab-server'])('rejects reused production keys before %s listens', async app => {
+  const resolve = createRequire(join(process.cwd(), 'package.json')).resolve;
+  const cli = resolve('vite-node/package.json', { paths: [dirname(resolve('vitest'))] });
+  const key = crypto.randomBytes(32).toString('hex');
+  const result = await new Promise<{ code: unknown; output: string }>(done => {
+    execFile(process.execPath, [
+      join(dirname(cli), 'vite-node.mjs'), '--config', 'vitest.config.ts', 'apps/' + app + '/src/index.ts',
+    ], {
+      timeout: 15000, env: {
+        ...process.env, NODE_ENV: 'production', API_PORT: '0', COLLAB_PORT: '0',
+        EMAIL_PROVIDER: 'smtp', SMTP_HOST: 'localhost', SMTP_USER: 'test', SMTP_PASS: 'test',
+        EMAIL_ENCRYPTION_KEY: crypto.randomBytes(32).toString('hex'),
+        JWT_SECRET: key, INTERNAL_SERVICE_KEY: key,
+      },
+    }, (error, stdout, stderr) => done({ code: error?.code, output: stdout + stderr }));
+  });
+  expect(result.code).toBe(1);
+  expect(result.output).not.toContain(key);
+  expect(result.output).toContain('independent production secrets');
+  expect(result.output).not.toMatch(/listening on port|storage buckets verified/i);
+}, 20000);

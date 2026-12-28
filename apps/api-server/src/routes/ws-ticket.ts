@@ -1,3 +1,4 @@
+import { documentAccess, lockAccessRevision } from '@knowledge/database';
 import { Router, Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import { z } from 'zod';
@@ -32,52 +33,13 @@ wsTicketRouter.post(
       const { workspaceId, documentId } = ticketRequestSchema.parse(req.body);
       const userId = req.user!.userId;
 
-      // DB-authoritative permission checks
-      const authz = await req.db!.execute(async (db) => {
-        // 1. Verify workspace membership
-        const member = await db
-          .selectFrom('workspace_members')
-          .where('workspace_id', '=', workspaceId)
-          .where('user_id', '=', userId)
-          .select(['role'])
-          .executeTakeFirst();
-
-        if (!member) {
-          return { allowed: false, reason: 'Not a workspace member' };
-        }
-
-        // 2. Verify document belongs to workspace
-        const doc = await db
-          .selectFrom('documents')
-          .where('id', '=', documentId)
-          .select(['workspace_id'])
-          .executeTakeFirst();
-
-        if (!doc) {
-          return { allowed: false, reason: 'Document not found' };
-        }
-
-        if (doc.workspace_id !== workspaceId) {
-          return { allowed: false, reason: 'Document does not belong to workspace' };
-        }
-
-        // 3. Verify user does not have explicit 'none' permission on document
-        const docPerm = await db
-          .selectFrom('document_permissions')
-          .where('document_id', '=', documentId)
-          .where('user_id', '=', userId)
-          .select(['role'])
-          .executeTakeFirst();
-
-        if (docPerm && docPerm.role === 'none') {
-          return { allowed: false, reason: 'Explicit document access denied' };
-        }
-
-        return { allowed: true };
+      const accessRevision = await req.db!.execute(async db => {
+        const revision = await lockAccessRevision(db, workspaceId);
+        const access = await documentAccess(db, workspaceId, [documentId]);
+        return access.get(documentId)?.capabilities.canRead ? revision : null;
       });
-
-      if (!authz.allowed) {
-        res.status(403).json({ error: authz.reason });
+      if (!accessRevision) {
+        res.status(403).json({ error: 'Document access denied' });
         return;
       }
 
@@ -86,6 +48,7 @@ wsTicketRouter.post(
       const redis = getRedisClient();
 
       const ticketData = {
+        accessRevision,
         userId,
         workspaceId,
         documentId,
@@ -94,17 +57,24 @@ wsTicketRouter.post(
       // Store in Redis with 30-second TTL
       await redis.setex(`ws_ticket:${ticket}`, 30, JSON.stringify(ticketData));
 
-      await req.db!.execute(async (trx) => {
-        await emitAuditEvent(trx, {
-          workspaceId,
-          actorId: userId,
-          action: 'ws.ticket.issued',
-          resourceType: 'document',
-          resourceId: documentId,
-          ipAddress: req.ip,
-          userAgent: req.get('user-agent'),
-        });
-      });
+      // Redis cannot participate in the SQL transaction. Pin both columns of
+      // the partitioned primary key across retries, including lost commit replies.
+      const retryIdentity = { id: crypto.randomUUID(), created_at: new Date() };
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          await req.db!.execute(trx => emitAuditEvent(trx, {
+            workspaceId, actorId: userId, action: 'ws.ticket.issued',
+            resourceType: 'document', resourceId: documentId,
+            ipAddress: req.ip, userAgent: req.get('user-agent'), retryIdentity,
+          }));
+          break;
+        } catch (error) {
+          if (attempt === 3) {
+            await redis.del(`ws_ticket:${ticket}`).catch(() => undefined);
+            throw error;
+          }
+        }
+      }
 
       res.json({ ticket });
     } catch (err) {

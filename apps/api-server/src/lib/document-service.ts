@@ -280,7 +280,7 @@ export async function updateDocument(
   const response = await fetch(`${env.COLLAB_INTERNAL_URL}/internal/documents/${documentId}/edit`, {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
     headers: { 'Content-Type': 'application/json', 'x-internal-key': env.INTERNAL_SERVICE_KEY },
-    body: JSON.stringify({ ...updates, workspaceId, userId: scopedDb.userId, handle }),
+    body: JSON.stringify({ ...updates, workspaceId, userId: scopedDb.userId, handle, session: scopedDb.session }),
   }).catch(() => { throw new AppError('Live editing unavailable', 503); });
   if (!response.ok) {
     const code = [400, 403, 409, 413].includes(response.status) ? response.status : 503;

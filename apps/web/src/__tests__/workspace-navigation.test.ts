@@ -45,7 +45,7 @@ vi.mock('@/components/ui', async () => {
   };
 });
 
-const el = React.createElement as any;
+const el = React.createElement as (component: React.ElementType, props?: object | null, ...children: React.ReactNode[]) => React.ReactElement;
 
 describe('Phase 5 T6 — Workspace Navigation & Application Shell Tests', () => {
   let container: HTMLDivElement;
@@ -76,7 +76,7 @@ describe('Phase 5 T6 — Workspace Navigation & Application Shell Tests', () => 
     });
   };
 
-  const mockAuthValue: any = {
+  const mockAuthValue = {
     user: { id: 'usr-1', email: 'test@example.com', name: 'Test User' },
     loading: false,
     error: null,
@@ -96,7 +96,7 @@ describe('Phase 5 T6 — Workspace Navigation & Application Shell Tests', () => 
     updated_at: overrides.updated_at || new Date().toISOString(),
   });
 
-  const createMockWorkspaceContext = (overrides?: any) => ({
+  const createMockWorkspaceContext = (overrides?: Record<string, unknown>) => ({
     workspaces: [createMockWorkspace({ id: 'ws-1', name: 'Workspace Alpha' })],
     activeWorkspace: createMockWorkspace({ id: 'ws-1', name: 'Workspace Alpha' }),
     userRole: 'editor' as const,
@@ -104,13 +104,13 @@ describe('Phase 5 T6 — Workspace Navigation & Application Shell Tests', () => 
     error: null,
     refreshWorkspaces: vi.fn().mockResolvedValue([]),
     loadWorkspace: vi.fn().mockResolvedValue(null),
-    createWorkspace: vi.fn().mockResolvedValue({} as any),
+    createWorkspace: vi.fn().mockResolvedValue({}),
     ...overrides,
   });
 
   const renderWithContext = async (
     ui: React.ReactElement,
-    wsOverrides?: any,
+    wsOverrides?: Record<string, unknown>,
   ) => {
     await renderComponent(
       el(
@@ -254,7 +254,7 @@ describe('Phase 5 T6 — Workspace Navigation & Application Shell Tests', () => 
 
     vi.spyOn(api, 'getWorkspaces').mockResolvedValue({ workspaces: [wsA, wsB] });
 
-    let resolveWsB: (val: any) => void;
+    let resolveWsB: (val: unknown) => void;
     const wsBPromise = new Promise((resolve) => {
       resolveWsB = resolve;
     });
@@ -469,7 +469,7 @@ describe('Phase 5 T6 — Workspace Navigation & Application Shell Tests', () => 
     const ws1Docs = [createMockDoc({ id: 'ws1-doc', title: 'Doc in WS 1', workspace_id: 'ws-1' })];
     const ws2Docs = [createMockDoc({ id: 'ws2-doc', title: 'Doc in WS 2', workspace_id: 'ws-2' })];
 
-    let resolveWs2: (val: any) => void;
+    let resolveWs2: (val: unknown) => void;
     const ws2Promise = new Promise((resolve) => {
       resolveWs2 = resolve;
     });
@@ -1052,15 +1052,15 @@ describe('Phase 5 T6 — Workspace Navigation & Application Shell Tests', () => 
       members: [
         {
           id: 'usr-1',
-          user_id: 'usr-1',
+          avatar_url: null,
           email: 'test@example.com',
           display_name: 'Test User',
           role: 'viewer',
-          joined_at: new Date().toISOString(),
+          created_at: new Date().toISOString(),
         },
       ],
-    } as any);
-    vi.spyOn(api, 'listWorkspaceInvitations').mockResolvedValue({ invitations: [] } as any);
+    });
+    vi.spyOn(api, 'listWorkspaceInvitations').mockResolvedValue({ invitations: [] });
 
     // 1. Viewer Role
     await renderWithContext(

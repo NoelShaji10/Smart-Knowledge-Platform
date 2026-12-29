@@ -227,7 +227,7 @@ export function InviteMemberModal({
                 {isEmailBound ? (
                   createdData.invitation.email_delivery_status === 'accepted_by_provider' ? (
                     <>
-                      <strong>Email sent:</strong> The invitation email has been sent to{' '}
+                      <strong>Accepted by provider.</strong> Check the inbox for{' '}
                       <code>{createdData.invitation.invitee_email}</code>. You can also share the direct link below.
                     </>
                   ) : createdData.invitation.email_delivery_status === 'failed' ||

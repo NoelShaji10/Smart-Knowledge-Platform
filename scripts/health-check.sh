@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 
-echo "Checking container statuses..."
-docker compose ps
+probe() {
+  curl --fail --silent --show-error --connect-timeout 2 --max-time 4 --output /dev/null "$2"
+  printf '%s ready\n' "$1"
+}
 
-echo "Pinging health endpoints..."
-curl -s http://localhost:3000/health || echo "API Server not running"
-curl -s http://localhost:3001/health || echo "Collab Server not running"
-curl -s http://localhost:6333/healthz || echo "Qdrant not running"
-curl -s http://localhost:4000/health || echo "LiteLLM not running"
+probe API "http://127.0.0.1:${API_PORT:-3002}/health"
+probe Collaboration "http://127.0.0.1:${COLLAB_PORT:-3001}/health"
+
+# Optional diagnostics are operator-invoked and never part of core readiness.
+if [[ "${1:-}" == "--optional" ]]; then
+  probe Qdrant "http://127.0.0.1:6333/healthz"
+  probe LiteLLM "http://127.0.0.1:4000/health"
+fi

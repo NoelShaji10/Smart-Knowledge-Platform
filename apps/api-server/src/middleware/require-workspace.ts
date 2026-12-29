@@ -12,15 +12,6 @@ export function isRoleAtLeast(userRole: WorkspaceRole, requiredRole: WorkspaceRo
   return (ROLE_RANK[userRole] || 0) >= (ROLE_RANK[requiredRole] || 0);
 }
 
-declare global {
-  namespace Express {
-    interface Request {
-      workspaceRole?: WorkspaceRole;
-      workspaceId?: string;
-    }
-  }
-}
-
 export function requireWorkspace(minRole?: WorkspaceRole) {
   return async (req: Request, res: Response, next: NextFunction) => {
     if (!req.user || !req.db) {

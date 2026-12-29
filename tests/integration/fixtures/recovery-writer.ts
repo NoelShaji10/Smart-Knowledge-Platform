@@ -1,4 +1,5 @@
-import { lockAccessRevision, withUserContext } from '@knowledge/database';
+import { getSystemDb, lockAccessRevision, withUserContext } from '@knowledge/database';
+import { issueRefreshToken } from '@knowledge/auth';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { once } from 'node:events';
@@ -23,7 +24,9 @@ async function writeAndWait() {
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('No test port');
   const ticket = crypto.randomUUID();
+  const family = await issueRefreshToken(getSystemDb(), ACTOR_ID);
   await getRedisClient().setex('ws_ticket:' + ticket, 30, JSON.stringify({
+    sessionId: family.familyId, accessExpiresAt: Date.now() + 60000,
     accessRevision: await withUserContext(ACTOR_ID, db => lockAccessRevision(db, WORKSPACE_ID)),
     userId: ACTOR_ID, workspaceId: WORKSPACE_ID, documentId: DOCUMENT_ID,
   }));

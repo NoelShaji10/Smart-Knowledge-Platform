@@ -49,7 +49,7 @@ vi.mock('@/components/ui', async () => {
 
 // Mock DocumentEditor to keep tests lightweight and focused on request flow
 vi.mock('@/components/editor/DocumentEditor', () => ({
-  DocumentEditor: ({ document }: any) =>
+  DocumentEditor: ({ document }: { document: { id: string; title: string } }) =>
     React.createElement('div', { 'data-testid': 'document-editor' }, document.title),
 }));
 
@@ -60,7 +60,7 @@ vi.mock('@/components/documents/VersionHistoryPanel', () => ({
 
 function createDeferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
-  let reject!: (reason?: any) => void;
+  let reject!: (reason?: unknown) => void;
   const promise = new Promise<T>((res, rej) => {
     resolve = res;
     reject = rej;
@@ -68,7 +68,7 @@ function createDeferred<T>() {
   return { promise, resolve, reject };
 }
 
-const el = React.createElement as any;
+const el = React.createElement as (component: React.ElementType, props?: object | null, ...children: React.ReactNode[]) => React.ReactElement;
 
 describe('Phase 5 T7 — Performance & Request-Flow Optimization Tests', () => {
   let container: HTMLDivElement;
@@ -99,7 +99,7 @@ describe('Phase 5 T7 — Performance & Request-Flow Optimization Tests', () => {
     });
   };
 
-  const mockAuthValue: any = {
+  const mockAuthValue = {
     user: { id: 'usr-1', email: 'test@example.com', name: 'Test User' },
     loading: false,
     error: null,
@@ -119,7 +119,7 @@ describe('Phase 5 T7 — Performance & Request-Flow Optimization Tests', () => {
     updated_at: overrides.updated_at || new Date().toISOString(),
   });
 
-  const createMockWorkspaceContext = (overrides?: any) => ({
+  const createMockWorkspaceContext = (overrides?: Record<string, unknown>) => ({
     workspaces: [createMockWorkspace({ id: 'ws-1', name: 'Workspace Alpha' })],
     activeWorkspace: createMockWorkspace({ id: 'ws-1', name: 'Workspace Alpha' }),
     userRole: 'editor' as const,
@@ -127,7 +127,7 @@ describe('Phase 5 T7 — Performance & Request-Flow Optimization Tests', () => {
     error: null,
     refreshWorkspaces: vi.fn().mockResolvedValue([]),
     loadWorkspace: vi.fn().mockResolvedValue(null),
-    createWorkspace: vi.fn().mockResolvedValue({} as any),
+    createWorkspace: vi.fn().mockResolvedValue({}),
     ...overrides,
   });
 
@@ -152,7 +152,7 @@ describe('Phase 5 T7 — Performance & Request-Flow Optimization Tests', () => {
     canManagePermissions: true,
   };
 
-  const renderWithContext = async (ui: React.ReactElement, wsOverrides?: any) => {
+  const renderWithContext = async (ui: React.ReactElement, wsOverrides?: Record<string, unknown>) => {
     await renderComponent(
       el(
         AuthContext.Provider,
@@ -226,8 +226,8 @@ describe('Phase 5 T7 — Performance & Request-Flow Optimization Tests', () => {
 
   describe('Task 3 — Document Fetch Request Fencing & Cancellation', () => {
     it('A → B race: Request B resolves first, Request A resolves later -> B is displayed and A is discarded', async () => {
-      const deferredA = createDeferred<any>();
-      const deferredB = createDeferred<any>();
+      const deferredA = createDeferred<Awaited<ReturnType<typeof api.getDocument>>>();
+      const deferredB = createDeferred<Awaited<ReturnType<typeof api.getDocument>>>();
 
       const getDocSpy = vi.spyOn(api, 'getDocument').mockImplementation((wsId, docId) => {
         if (docId === 'doc-a') return deferredA.promise;
@@ -276,8 +276,8 @@ describe('Phase 5 T7 — Performance & Request-Flow Optimization Tests', () => {
     });
 
     it('A → B race: Request A resolves first, Request B resolves later -> B is displayed once resolved', async () => {
-      const deferredA = createDeferred<any>();
-      const deferredB = createDeferred<any>();
+      const deferredA = createDeferred<Awaited<ReturnType<typeof api.getDocument>>>();
+      const deferredB = createDeferred<Awaited<ReturnType<typeof api.getDocument>>>();
 
       vi.spyOn(api, 'getDocument').mockImplementation((wsId, docId) => {
         if (docId === 'doc-a') return deferredA.promise;
@@ -322,8 +322,8 @@ describe('Phase 5 T7 — Performance & Request-Flow Optimization Tests', () => {
     });
 
     it('Stale error rejection: Request A fails after Request B succeeds -> B preserved, error ignored', async () => {
-      const deferredA = createDeferred<any>();
-      const deferredB = createDeferred<any>();
+      const deferredA = createDeferred<Awaited<ReturnType<typeof api.getDocument>>>();
+      const deferredB = createDeferred<Awaited<ReturnType<typeof api.getDocument>>>();
 
       vi.spyOn(api, 'getDocument').mockImplementation((wsId, docId) => {
         if (docId === 'doc-a') return deferredA.promise;
@@ -361,8 +361,8 @@ describe('Phase 5 T7 — Performance & Request-Flow Optimization Tests', () => {
     });
 
     it('Request B fails after Request A succeeds -> displays error for current route B', async () => {
-      const deferredA = createDeferred<any>();
-      const deferredB = createDeferred<any>();
+      const deferredA = createDeferred<Awaited<ReturnType<typeof api.getDocument>>>();
+      const deferredB = createDeferred<Awaited<ReturnType<typeof api.getDocument>>>();
 
       vi.spyOn(api, 'getDocument').mockImplementation((wsId, docId) => {
         if (docId === 'doc-a') return deferredA.promise;
@@ -398,9 +398,9 @@ describe('Phase 5 T7 — Performance & Request-Flow Optimization Tests', () => {
     });
 
     it('Rapid A → B → C navigation deterministically renders C regardless of resolution order', async () => {
-      const deferredA = createDeferred<any>();
-      const deferredB = createDeferred<any>();
-      const deferredC = createDeferred<any>();
+      const deferredA = createDeferred<Awaited<ReturnType<typeof api.getDocument>>>();
+      const deferredB = createDeferred<Awaited<ReturnType<typeof api.getDocument>>>();
+      const deferredC = createDeferred<Awaited<ReturnType<typeof api.getDocument>>>();
 
       vi.spyOn(api, 'getDocument').mockImplementation((wsId, docId) => {
         if (docId === 'doc-a') return deferredA.promise;
@@ -452,7 +452,7 @@ describe('Phase 5 T7 — Performance & Request-Flow Optimization Tests', () => {
     });
 
     it('Unmount while request is pending aborts the in-flight controller without state warnings', async () => {
-      const deferred = createDeferred<any>();
+      const deferred = createDeferred<Awaited<ReturnType<typeof api.getDocument>>>();
       let passedSignal: AbortSignal | undefined;
 
       vi.spyOn(api, 'getDocument').mockImplementation((wsId, docId, options) => {
@@ -487,8 +487,8 @@ describe('Phase 5 T7 — Performance & Request-Flow Optimization Tests', () => {
     });
 
     it('G. Same document requested twice with different generations (e.g. Retry Connection): only latest generation updates state', async () => {
-      const deferred1 = createDeferred<any>();
-      const deferred2 = createDeferred<any>();
+      const deferred1 = createDeferred<Awaited<ReturnType<typeof api.getDocument>>>();
+      const deferred2 = createDeferred<Awaited<ReturnType<typeof api.getDocument>>>();
 
       let callCount = 0;
       vi.spyOn(api, 'getDocument').mockImplementation(() => {
@@ -543,8 +543,8 @@ describe('Phase 5 T7 — Performance & Request-Flow Optimization Tests', () => {
 
   describe('Task 5 & 9 — Navigation Context Cancellation & Scoped Events', () => {
     it('Workspace change aborts previous in-flight listDocuments request', async () => {
-      const deferred1 = createDeferred<any>();
-      const deferred2 = createDeferred<any>();
+      const deferred1 = createDeferred<Awaited<ReturnType<typeof api.listDocuments>>>();
+      const deferred2 = createDeferred<Awaited<ReturnType<typeof api.listDocuments>>>();
       const signals: (AbortSignal | undefined)[] = [];
 
       vi.spyOn(api, 'listDocuments').mockImplementation((wsId, params) => {
@@ -651,7 +651,7 @@ describe('Phase 5 T7 — Performance & Request-Flow Optimization Tests', () => {
 
   describe('Task 6 — Mutation Double-Click & In-Flight Protection', () => {
     it('CreateDocumentModal ignores duplicate submits while request is in-flight', async () => {
-      const deferred = createDeferred<any>();
+      const deferred = createDeferred<Awaited<ReturnType<typeof api.createDocument>>>();
       const createSpy = vi.spyOn(api, 'createDocument').mockImplementation(() => deferred.promise);
 
       const onCreated = vi.fn();
@@ -702,7 +702,7 @@ describe('Phase 5 T7 — Performance & Request-Flow Optimization Tests', () => {
     });
 
     it('MoveDocumentModal ignores duplicate submits while request is in-flight', async () => {
-      const deferred = createDeferred<any>();
+      const deferred = createDeferred<Awaited<ReturnType<typeof api.moveDocument>>>();
       const moveSpy = vi.spyOn(api, 'moveDocument').mockImplementation(() => deferred.promise);
 
       const docToMove = createMockDoc({ id: 'doc-moving', parent_id: null });
@@ -752,7 +752,7 @@ describe('Phase 5 T7 — Performance & Request-Flow Optimization Tests', () => {
     });
 
     it('DocumentHeader checkpoints ignore duplicate clicks while in-flight', async () => {
-      const deferred = createDeferred<any>();
+      const deferred = createDeferred<Awaited<ReturnType<typeof api.createVersion>>>();
       const createVersionSpy = vi.spyOn(api, 'createVersion').mockImplementation(() => deferred.promise);
 
       const doc = createMockDoc({ id: 'doc-ver-1' });
@@ -787,12 +787,11 @@ describe('Phase 5 T7 — Performance & Request-Flow Optimization Tests', () => {
       expect(createVersionSpy).toHaveBeenCalledTimes(1);
 
       await act(async () => {
-        deferred.resolve({ version: { id: 'v-1', version_number: 2 } });
+        deferred.resolve({ version: { id: 'v-1', version_number: 2, document_id: 'doc-1', snapshot_key: null, content_text: '', title: 'Snapshot', created_by: null, trigger: 'manual', created_at: new Date().toISOString() } });
         await Promise.resolve();
       });
     });
   });
-
 
   // =========================================================================
   // TASK 4: WORKSPACE CONTEXT REQUEST FENCING
@@ -800,8 +799,8 @@ describe('Phase 5 T7 — Performance & Request-Flow Optimization Tests', () => {
 
   describe('Task 4 — WorkspaceContext Request Fencing', () => {
     it('refreshWorkspaces: Stale list response cannot overwrite newer list', async () => {
-      const deferred1 = createDeferred<any>();
-      const deferred2 = createDeferred<any>();
+      const deferred1 = createDeferred<Awaited<ReturnType<typeof api.getWorkspaces>>>();
+      const deferred2 = createDeferred<Awaited<ReturnType<typeof api.getWorkspaces>>>();
 
       let callCount = 0;
       vi.spyOn(api, 'getWorkspaces').mockImplementation(() => {
@@ -861,9 +860,9 @@ describe('Phase 5 T7 — Performance & Request-Flow Optimization Tests', () => {
     });
 
     it('loadWorkspace: Switching A → B → A ensures stale B error cannot destroy valid A state', async () => {
-      const deferredA1 = createDeferred<any>();
-      const deferredB = createDeferred<any>();
-      const deferredA2 = createDeferred<any>();
+      const deferredA1 = createDeferred<Awaited<ReturnType<typeof api.getWorkspace>>>();
+      const deferredB = createDeferred<Awaited<ReturnType<typeof api.getWorkspace>>>();
+      const deferredA2 = createDeferred<Awaited<ReturnType<typeof api.getWorkspace>>>();
 
       const getWsSpy = vi.spyOn(api, 'getWorkspace').mockImplementation((id: string) => {
         if (id === 'ws-a' && getWsSpy.mock.calls.length === 1) return deferredA1.promise;
@@ -938,7 +937,7 @@ describe('Phase 5 T7 — Performance & Request-Flow Optimization Tests', () => {
 
   describe('Task 6 — Archived Document Banner Restore Double-Click Protection', () => {
     it('Restore Document button in archived banner prevents duplicate API calls while in-flight', async () => {
-      const deferred = createDeferred<any>();
+      const deferred = createDeferred<Awaited<ReturnType<typeof api.restoreDocument>>>();
       const restoreSpy = vi.spyOn(api, 'restoreDocument').mockImplementation(() => deferred.promise);
 
       const archivedDoc = createMockDoc({ id: 'doc-archived', is_archived: true });
@@ -1002,8 +1001,8 @@ describe('Phase 5 T7 — Performance & Request-Flow Optimization Tests', () => {
       try {
         await expect(
           api.getDocument('ws-1', 'doc-1', { signal: controller.signal }),
-        ).rejects.toSatisfy((err: any) => {
-          return err.name === 'AbortError' && !(err instanceof ApiError);
+        ).rejects.toSatisfy((err: unknown) => {
+          return err instanceof Error && err.name === 'AbortError' && !(err instanceof ApiError);
         });
       } finally {
         globalThis.fetch = originalFetch;

@@ -1,31 +1,28 @@
-# Phase 3 · Internal alpha release and implementation plan
+# Phase 3 · Engineering readiness and operational qualification
 
-14 December 2026 · Planning only · Review base `c6cbf301f97e6a42c1b31563fdd0d0204f395825` plus the local working tree
+28 December 2026 · Scope revision for owner review · Planning only
 
-## 1. Executive summary
+## 1. Two separate milestones
 
-**Hold the first real-user release.** There is enough local evidence to plan a rehearsal with synthetic data. There is no verified deployable revision, production-like environment, recovery drill or operational sign-off. A clean checkout of HEAD would omit essential security code and all five Phase 2 migrations.
+**3A is the engineering gate for continued product development. 3B is the operational gate for real users.** The team may move to separately authorized knowledge and AI development after 3A without waiting for infrastructure, staffing or the availability rehearsal. Neither this plan nor a 3A pass authorizes deployment, AI work or user onboarding.
 
-The smallest target consistent with [architecture §16](docs/ARCHITECTURE.md) is one internal VM (8 CPU, 32 GB RAM), Docker Compose, one collaboration process, approximately ten named users and 100 documents. Use the four application services and PostgreSQL, Redis and MinIO. Keep distributed mode disabled and AI services outside the alpha critical path. This accepts a host failure domain and requires a tested restore. See [decisions D1–D9](PHASE_3_DECISIONS_REQUIRED.md).
+| Milestone | Required outcome | Evidence and boundary |
+|---|---|---|
+| [3A Engineering readiness](PHASE_3A_EXECUTION_PLAN.md) | A01–A15 in sequence. Reproduce suspected defects, harden authority and durability, correct workflows, prove local builds, recovery and regressions. | Local synthetic data, isolated processes and CI. No production credentials, VM, DNS, SMTP account, TLS deployment, monitoring service or elapsed operational window required. |
+| [3B Operational qualification](PHASE_3B_RELEASE_CHECKLIST.md) | B01–B11 before real users, with a separate topology condition for multi-host service. | Qualify the actual candidate and operations. All checks remain open. Use one collaboration process with distributed mode disabled. |
+| Later product work | Separately authorize roadmap items and revisit readiness for the resulting artifact. | Interval-created numbered history deferred. No semantic ingestion, embeddings, Qdrant document indexing, AI Q&A, RAG, suggestions, connectors or billing in Phase 3. No stub counts as product delivery. |
 
-**Release blockers, in order of consequence**
+[Decision register](PHASE_3_DECISIONS_REQUIRED.md) carries Option A for D1–D9 as planning direction. Resolve session-state design and audit granularity at the specific boundaries identified there. Preserve [Phase 2 decisions](PHASE_2_DECISIONS.md) and AGENTS.md. The default alpha target remains §16 single VM, separate containers, private TLS, approximately ten named users and 100 documents.
 
-1. Protect the release artifact, database authority and secrets. Close the migration-ledger and restore-epoch privilege gaps. Verify the actual TLS, proxy, ticket and logout boundaries.
-2. Prove that “saved”, offline copies and restored state all refer to durable content. Exercise failed writes and shutdown without a supervisor silently killing the last copy.
-3. Demonstrate the complete non-AI stack, including real queue production, invitation delivery and useful health signals. Restore the matched SQL and object set on an empty host.
-4. Meet the defined load, recovery, browser, alert and support gates before inviting users. The distributed gate becomes mandatory if more than one collaboration process can serve traffic, including during rollout.
-
-**Evidence convention.** Observed means file inspection or a read-only local check on the date above. Historical means reported in a prior phase. Risk means a consequence to validate. All future actions, thresholds beyond the PRD, timings and staffing below are proposals. No source, configuration, SQL, runtime state or deployment was changed for this review. No fresh build, suite, login, load test or failure injection was run.
-
-The [PRD](PRD.md) alpha milestone prioritizes FR-1–4 and FR-12–13. Follow the [approved decisions](PHASE_2_DECISIONS.md) where FR-4 conflicts with offline scope. Reconcile server-admitted work only. Keep disconnected views read-only, cold launch locked, the existing permission matrix and W5 Option A. Do not add search ingestion, embeddings, vector indexing, question answering, RAG, AI generation, connectors or billing. Comments and other unfinished product features are outside this release plan.
+**How to read the retained review.** Sections 2–5 record the 14 December review and target controls. Recheck findings before remediation. Sections 6–9 and 13 specify full **3B** qualification. Within them P0 means required for real users and P1 distributed tests become mandatory before any distributed deployment. Only the explicitly local subset in the 3A execution plan gates engineering. Earlier single-letter workstreams are superseded.
 
 ## 2. Phase 2 release-readiness review
 
 ### Evidence and change control
 
 - Read [AGENTS.md](AGENTS.md), the PRD, [architecture](docs/ARCHITECTURE.md), [initial audit](docs/INITIAL_CODEBASE_AUDIT.md), [Phase 1 baseline](PHASE_1_VERIFICATION_REPORT.md), Phase 2 [plan](PHASE_2_IMPLEMENTATION_PLAN.md), [progress](PHASE_2_PROGRESS.md), [decisions](PHASE_2_DECISIONS.md), [final report](PHASE_2_FINAL_REPORT.md) and [handoff](PHASE_2_HANDOFF.md). The early audit describes earlier code. Current source controls the implementation findings.
-- Before these two reports, `git status --short -uall` showed **68 modified, 31 untracked, zero staged**. The tracked diff had 2,895 additions and 2,720 deletions. `git diff --check` passed for tracked changes. Appendix A accounts for the 99 paths. Git cannot establish authorship or exact phase provenance from an uncommitted tree. Review all entries and record an owner-approved revision, migration hashes, image digests and build inputs. Do not package the working directory wholesale. Ignored environment files and a local `dump.rdb` were present.
-- Historical Phase 1 had 887 tests, 27 strict and 15 migrations. Historical Phase 2 had 995/995 in 99 files, 29/29 strict, 24/24 uncached tasks, 20 migrations, 7 two-process tests and a separate two-tab Chrome smoke. Focused counts overlap. The current test ledger independently has 20 entries ending in 0020. No parity with staging is established.
+- On 14 December the review identified 68 tracked modifications and 31 untracked files. On 28 December the tree was clean before this revision. HEAD `a3a7a0734a5756a4c5897b612fbf45da12b9da7a` includes 101 changed paths relative to `c6cbf301`, including the two original plans. The earlier packaging omission warning is resolved at the Git inventory level. Clean build and artifact content still require A01 and A11. Appendix A preserves the original inventory.
+- Historical Phase 1 had 887 tests, 27 strict and 15 migrations. Historical Phase 2 had 995/995 in 99 files, 29/29 strict, 24/24 uncached tasks, 20 migrations, 7 two-process tests and a separate two-tab Chrome smoke. Focused counts overlap. The 14 December ledger check found 20 entries ending in 0020. No parity with staging is established.
 
 ### What survives review and where evidence ends
 
@@ -201,51 +198,20 @@ This is a source walkthrough of the shipped paths and prior fixture coverage. Th
 | [ ] Permission management | W/components/documents/DocumentPermissionsModal.tsx and W/app/(app)/workspaces/[workspaceId]/documents/[documentId]/page.tsx gate actions using capabilities. | Owner retains access. Restricted admin cannot recover their own content. Creator-editor can manage only permitted targets. No admin promotion by document grant. Test denial while the editor, history or modal is open, and ensure regrant requires fresh access. |
 | [ ] Offline and errors | W/lib/{read-cache,collab-provider,api}.ts, W/hooks/useCollaboration.ts. Disconnect may immediately display reconnecting. Device storage and timer behavior vary. | Visible read-only banner, no PATCH or upload from offline edits, verified confirmed copy only, no cold reopening, expires within 15 minutes or earlier token expiry. Recheck on wake, switch, logout, denial and reconnect. Show distinct 403/409/429/503 guidance without raw internals. |
 
-## 10. Prioritized workstreams
+## 10. Engineering blockers
 
-P0 blocks the internal cohort. P1 blocks broader beta and is promoted to P0 when its feature or topology is selected. P2 is optional operational improvement. Each row is an independently reviewable change set. File references use the prefixes in §2. The named scenarios in §§5–9 form part of each row's acceptance contract. Before changes, capture a failing regression or missing control. After changes, run the affected focused cases and §12 gates. No new service or dependency is authorized by this plan.
-
-| ID, priority and objective | Existing problem, files and implementation | Dependencies and security | Regression and acceptance | Deployment and rollback |
-|---|---|---|---|---|
-| A · P0 Reproducible release | Untracked code, incomplete CI and build inputs. Root package.json, turbo.json, .github/workflows/ci.yml, scripts and app manifests. Inventory files, verify checksums, build four immutable artifacts, pin inputs and require mandatory database tests. | D1. Review credentials, provenance, production dependency/image scans and build context. | Clean Linux checkout builds, lints, typechecks and runs all applicable tests. Missing DB or artifact fails CI. Record hashes, scan result and tested configuration. | Promote one manifest. Withdraw rejected artifacts and retain the last compatible set. |
-| B · P0 Protect data authority | Ledger, epoch and default-grant gaps in P/database/src/{client,migrate,document-access}.ts and migrations 0004, 0014, 0016–20. Design additive grant/guard corrections, audit partitions, explicit migration identity and catalog assertions. | A, D3, D6. Preserve RLS, system-only publication, append-only audit and transaction scope. | Rehearse empty and populated upgrade. Runtime cannot change ledger, epoch or audit history outside approved system operations. T/document-authority.test.ts, audit coverage and real-role security cases pass. | Verified backup before promotion. Apply once while quiescent. Stop on drift, use reviewed forward repair or matched restore. Never relax grants to roll back. |
-| C · P0 Secure deployment and health | Missing app packaging, TLS and core readiness. Compose, .env.example, P/config/src/env.ts, apps/web/next.config.js, A/{app,server,routes/health}.ts, C/{index,server,health}.ts. Implement §3 startup, private routing, health contracts, timeouts and shutdown hooks. | A, B, D2–D3. Protect internal key, operator endpoints and data volumes. | Core stack starts without AI or development env. TLS and private command checks pass. Wrong target, absent bucket, unreachable DB and unhealthy writer fail readiness. No routine dependency loss causes a restart storm. | Bring up dark, then canary. Close ingress on failure and restore prior manifest, compatible secret set and network boundaries. |
-| D · P0 Identity and access lifecycle | Proxy quotas, active-session cutoff, stale authority and request logging. A/middleware, A/routes/{auth,ws-ticket,documents}.ts, C/{access-dispatch,version-authority,live-edit,server}.ts, P/auth and W/contexts. Implement §5 limits, revocation ordering, redaction and session policy. | B, C, D4. Preserve single-use upgrade tickets and PostgreSQL checks. | T/live-revocation.test.ts plus real proxy, shared NAT, lost notification, in-flight publication, expiry, sign-out and cross-tab tests. No stale protected dispatch or leaked canary. | Coordinated API/WS/web release. Invalidate stale sessions, pause access and revert to a compatible protected build only. |
-| E · P0 Durable edits and cache | Confirmation gap, restore races, ambiguous retries and potentially unbounded drain. C/{room-manager,snapshot-service,server}.ts, P/storage/src/snapshots.ts, W/lib/{collab-provider,read-cache,api}.ts and editor components. Bind cache to verified generation/bytes, bound save age, add stable operation identity and guarded restore UX. | B–D, D7. No offline writes, automatic stale replay or silent forced stop. | T/cross-instance-fencing.test.ts, T/fixtures/{blocked-drain,recovery-writer,offline-browser}.ts and §6 single-node faults. Block PUT before late join. Require exact confirmed readback after restart and no duplicate history. | Drain before switching protocol. Keep compatible reader, objects and ledger. Disable affected command or freeze writes if ambiguous. |
-| F · P0 Invitations and workers | Producer initialization, null enqueue, SMTP parsing and claims. P/jobs/src/{boss,invitation-email,idempotency}.ts, A/lib/invitation-service.ts, apps/workers/src/{main,handlers/*}.ts. Start and stop producer pools deliberately, check queue outcome, expose sweep health and protect delivery claims. | B, C, D3, D8. Keep payloads encrypted and sender permissions narrow. | Worker off then on, duplicate invocation, restart after provider acceptance, failed queue and delayed sweep. Verify one valid active invitation, observable outcome, safe retry, no false sent state or raw token in logs. | Enable consumers before mail ingress. On failure pause issuance, preserve jobs, claims and old keys, reconcile before resuming. |
-| G · P0 Recoverable data | No demonstrated matched backup. P/database/src/migrate.ts, P/storage/src/snapshots.ts, C/snapshot-service.ts, operational runbooks. Implement §7 manifest, encrypted independent backups and restore rehearsal. | B, C, E, F, D5–D6. Separate restore and deletion privileges. | Fail rehearsal for missing bytes, wrong encryption key or ledger drift. Pass RPO/RTO drill and full reference, permission and audit reconciliation. | Enable protection before real users. On tooling failure retain all copies, suspend promotion, restore last verified chain in isolation. |
-| H · P0 Operable service | Partial health, no proven dashboards or paging. P/config/src/logger.ts, A/middleware/error-handler.ts, C/{room-manager,cluster,access-dispatch}.ts, workers and DB pools. Deliver §8 views, alert routing and incident procedures. | C, D, F, D9. Private access, redaction and bounded labels. | Synthetic failures trigger expected pages, no secrets, on-call acknowledgement and evidence of recovery. | Enable before soak. Fall back to audited manual checks during repair and halt expansion while visibility is impaired. |
-| I · P0 Capacity and recovery qualification | Local seeded benchmark does not traverse ingress. T/{live-revocation,distributed-room,cross-instance-fencing}.test.ts, browser fixtures and target services. Implement §6 controlled replay and fault programme. | C–H, D1, D9. Isolated data, bounded test scope and explicit stop conditions. | All P0 workloads and faults pass, including 101 editors, per-run p95, 8 h soak and seven-day rehearsal. Publish latency distributions, resource peaks, errors and reconciliation evidence. | Synthetic rehearsal first. Abort on isolation failure, restore the test environment from a verified set and repeat failed gates. |
-| J · P0 User acceptance and rollout | Separate harness misses integrated UX. W/app, W/components, W/contexts, W/hooks, W/lib and T/fixtures/offline-client.tsx. Address §9 findings and rehearse incident communication. | D–I, D7–D9. Synthetic personas, explicit data classification, no real records before approval. | All §9 rows signed by tester and owner, including accessibility, restricted roles and useful recovery messages. No open P0 issue. | Invite a two-user pilot after approval, then the named cohort. Freeze invitations and follow §13 on regression. |
-| K · P1 Distributed qualification | C/{cluster,presence,server}.ts, T/distributed-room.test.ts and fixtures/cluster-node.ts. Verify common membership, lease renewal, barriers, owner replacement, transfer limits, remote-only drain and recovery at scale. | E, G–I, D1–D2. Promote to P0 before any concurrent process deployment. | All distributed rows in §6 with real private network faults and 24 h soak. No split ownership or old-epoch resurrection. | All nodes quiescent for membership change. Roll back by draining the entire set then enabling one compatible writer. |
-| L · P1 Broader operations | Compose optional probes, CI, worker retry and retention runbooks. Validate image-native probes, recurring partition creation, durable idempotency for enabled handlers and longer capacity tests. | A, F–I. No AI processing. Keep §6 identities and private service boundaries. | Optional outage leaves core green. Separate optional readiness works when enabled. Partition rollover and duplicate/restart tests pass. | Stage separately. Disable optional checks or handlers and retain core health and durable records. |
-| M · P2 Operational efficiency | Manual evidence assembly and inventory costs. Storage inventory, dashboards and release scripts. Automate read-only drift summaries and drill reports, consider §16 optional tracing. | G, H, D6. No automatic deletion, payload traces or external export. | Reports match a manually verified inventory and redaction tests. | Read-only rollout. Disable automation and retain manual checks. |
-
-For F and L preserve `index.document = document_id + version` (committed generation where present), `embed.document = document_id + chunk_index + content_hash`, `ai.suggest = document_id + version + type + prompt_hash`, `permissions.sync = document_id + sorted(user_ids) + action` and `snapshot.compact = document_id`. No stub is promoted to an AI feature.
+- A01–A04 establish the release baseline, restrict ledger and epoch changes and prove authorization ordering for version publication.
+- A05–A08 enforce session termination, commit-bound offline reads, bounded continuous saves and ordered single-process restore.
+- A09–A12 establish producer delivery, independent core health, CI and production builds, local container packaging and accurate user feedback.
+- A13–A15 prove local backup restoration, minimum telemetry, security and bounded performance. Instrumentation precedes measurements so the final run can verify the signals.
 
 ## 11. Dependencies and execution order
 
-1. Resolve D1–D4 for the candidate. Start A, then B and C. Design backup, alert and UAT evidence in parallel without touching user data.
-2. D and F can proceed independently once their prerequisites hold. E uses D's revision and session contract. Resolve D5–D9 before operational rehearsal.
-3. Begin H instrumentation alongside service work, complete G and H after E/F. Start I only with telemetry, protected test stores and an assigned responder. Run K here too if distributed mode is selected.
-4. Prepare J scenarios early. Complete J against the exact I-qualified artifact. Any code or configuration correction reopens affected downstream gates. L and M are outside the default alpha critical path.
+Follow the [sequential plan](PHASE_3A_EXECUTION_PLAN.md) and update the [progress register](PHASE_3_PROGRESS.md), [decision log](PHASE_3_DECISIONS_REQUIRED.md) and [handoff](PHASE_3_HANDOFF.md) at each checkpoint. On passing a workstream continue automatically during authorized implementation. End 3A with a versioned engineering evidence pack. Open 3B only on a separate real-user preparation instruction. Refresh affected gates if later product work changes the candidate.
 
-## 12. Acceptance criteria and evidence pack
+## 12. Acceptance and evidence
 
-From a clean reviewed revision use a disposable isolated PostgreSQL 16 database with separate roles, Redis 7 namespace and synthetic MinIO buckets. Pin test environment values explicitly as in PHASE_2_HANDOFF.md. Never reuse alpha credentials for CI. Proposed gate sequence for future execution only.
-
-```powershell
-$env:REQUIRE_DB = '1'
-pnpm db:migrate
-pnpm build
-pnpm lint
-pnpm typecheck --force
-pnpm test
-pnpm test:security
-pnpm test tests/integration/distributed-room.test.ts
-```
-
-Run the separate Chrome fixture using the command in PHASE_2_FINAL_REPORT.md. Then repeat the actual deployed UI journeys and §6–9 rehearsals. Require successful exits, no unexplained count reduction, skips, early returns, setup failures or timeouts, and no weakened assertions. Archive per-file counts, versions, migration hashes, environment fingerprints without secrets, raw percentile distributions, recovery timings and signed findings. Historical 995/29/24 are comparison points. Require all P0 workstream evidence and residual-risk ownership, not a particular inflated test count.
+3A exits only with all fifteen engineering rows verified against the candidate, resolved applicable design choices and no unexplained failures. Local smoke tests cannot certify a production SLO, RPO, RTO or SMTP delivery. 3B uses the detailed programme above and its own evidence register. Require sign-off on one immutable manifest. Later optional improvements include inventory reporting, additional tracing and longer stress runs. Protect recovery objects throughout.
 
 ## 13. Risks and rollback strategy
 
@@ -258,24 +224,15 @@ Run the separate Chrome fixture using the command in PHASE_2_FINAL_REPORT.md. Th
 
 On a build-only rollback restore a compatible whole release set, invalidate incompatible tickets, refresh web assets and confirm private command compatibility. Fence old writers before routing. The pilot expands only after a proposed 48 hours of healthy evidence. A rollback exercise is itself a P0 test.
 
-## 14. Internal alpha release checklist
+## 14. Real-user release gate
 
-- [ ] Owner records D1–D9 dispositions, data scope, named approvers, support window and stop authority.
-- [ ] Reviewed revision includes all intended files and only those files. Reproducible build, scan and mandatory suites pass.
-- [ ] Migration rehearsal, real-role checks, audit coverage, checksum verification and rollback drill signed.
-- [ ] TLS, internal access, origin, service isolation, credential rotation and redaction tests pass.
-- [ ] Core stack cold-starts without AI, reports accurate readiness and drains safely under failure.
-- [ ] Invitation, worker delivery and replay outcomes verified with controlled SMTP.
-- [ ] Matched off-host backup restored successfully. No missing objects. Recovery objectives met.
-- [ ] Load, fault, availability and alert gates pass. Distributed mode disabled or K passed.
-- [ ] Complete §9 browser checklist, tester guidance on offline limits, incident contact and rollback communications approved.
-- [ ] Release owner, operations, security and QA sign the same evidence pack before pilot. No P0 waiver implied by this document.
+Use the [3B release checklist](PHASE_3B_RELEASE_CHECKLIST.md) as the single sign-off record. All operational prerequisites remain deferred and unverified. No release follows automatically from engineering completion.
 
 ## Appendix A. Working-tree review register
 
-The paths below are the pre-plan status inventory, including historical context files. M means modified tracked and U means untracked. Group references point to the review and future verification scope. The two new planning documents are excluded.
+The paths below are the pre-plan status inventory, including historical context files. M means modified tracked and U means untracked. Labels describe the historical review. All listed paths are now tracked. The two new planning documents are excluded.
 
-### Configuration and rollout · A/C/D
+### Configuration and rollout
 
 - M `.env.example`
 - M `apps/api-server/src/server.ts`
@@ -284,7 +241,7 @@ The paths below are the pre-plan status inventory, including historical context 
 - M `packages/config/src/env.ts`
 - M `packages/email/src/__tests__/transport-factory.test.ts`
 
-### API, requests, identity, authority and audit · B/D/F
+### API, requests, identity, authority and audit
 
 - M `apps/api-server/src/lib/audit.ts`
 - M `apps/api-server/src/lib/document-permission-service.ts`
@@ -310,7 +267,7 @@ The paths below are the pre-plan status inventory, including historical context 
 - U `packages/database/src/audit.ts`
 - U `packages/database/src/document-access.ts`
 
-### Recovery, transport and distributed ownership · D/E/K
+### Recovery, transport and distributed ownership
 
 - M `apps/collab-server/src/index.ts`
 - M `apps/collab-server/src/room-manager.ts`
@@ -324,7 +281,7 @@ The paths below are the pre-plan status inventory, including historical context 
 - U `apps/collab-server/src/presence.ts`
 - U `apps/collab-server/src/version-authority.ts`
 
-### Web lifecycle and worker behavior · D/E/F/J
+### Web lifecycle and worker behavior
 
 - M `apps/web/src/app/(app)/workspaces/[workspaceId]/documents/[documentId]/page.tsx`
 - M `apps/web/src/components/documents/DocumentPermissionsModal.tsx`
@@ -339,7 +296,7 @@ The paths below are the pre-plan status inventory, including historical context 
 - M `apps/workers/src/handlers/index-document.ts`
 - U `apps/web/src/lib/read-cache.ts`
 
-### Schema and rollout order · B/G
+### Schema and rollout order
 
 - U `packages/database/migrations/0016_committed_recovery.sql`
 - U `packages/database/migrations/0017_effective_document_permissions.sql`
@@ -347,7 +304,7 @@ The paths below are the pre-plan status inventory, including historical context 
 - U `packages/database/migrations/0019_workspace_access_revision.sql`
 - U `packages/database/migrations/0020_restore_epoch.sql`
 
-### Protocol, editor and worker regressions · E/F/J
+### Protocol, editor and worker regressions
 
 - M `apps/collab-server/src/__tests__/collab-persistence-failures.test.ts`
 - M `apps/collab-server/src/collab-restore.test.ts`
@@ -362,7 +319,7 @@ The paths below are the pre-plan status inventory, including historical context 
 - M `apps/workers/src/workers.test.ts`
 - U `apps/web/src/__tests__/offline-read.test.ts`
 
-### Integration and security regressions · B/D/E/H/I/K
+### Integration and security regressions
 
 - M `tests/integration/audit-coverage.test.ts`
 - M `tests/integration/auth-flow.test.ts`
@@ -381,7 +338,7 @@ The paths below are the pre-plan status inventory, including historical context 
 - U `tests/integration/document-authority.test.ts`
 - U `tests/integration/live-revocation.test.ts`
 
-### Independent processes and browser fixtures · I/J/K
+### Independent processes and browser fixtures
 
 - U `tests/integration/fixtures/blocked-drain.ts`
 - U `tests/integration/fixtures/cluster-node.ts`

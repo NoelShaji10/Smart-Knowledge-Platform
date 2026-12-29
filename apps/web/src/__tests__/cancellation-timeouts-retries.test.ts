@@ -183,7 +183,7 @@ describe('Task 3: Cancellation, Timeouts, and Retries', () => {
       });
 
       const controller = new AbortController();
-      const addSpy = vi.spyOn(controller.signal, 'addEventListener');
+      vi.spyOn(controller.signal, 'addEventListener');
       const removeSpy = vi.spyOn(controller.signal, 'removeEventListener');
 
       await expect(

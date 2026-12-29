@@ -42,11 +42,13 @@ export function hashToken(rawToken: string): string {
 export function issueAccessToken(
   user: { id: string; email: string; emailVerified?: boolean },
   workspaces: WorkspaceClaim[] = [],
+  sessionId?: string,
 ): string {
   const env = getEnv();
   return jwt.sign(
     {
       sub: user.id,
+      sid: sessionId,
       email: user.email,
       email_verified: Boolean(user.emailVerified),
       workspaces,
@@ -77,6 +79,12 @@ export async function issueRefreshToken(
   expiresAt.setDate(expiresAt.getDate() + env.JWT_REFRESH_EXPIRY_DAYS);
 
   await withSystemContext(async (sysDb) => {
+    const account = await sysDb.selectFrom('users').select('disabled')
+      .where('id', '=', userId).forUpdate().executeTakeFirst();
+    if (!account || account.disabled) throw new Error('Invalid email or password');
+    await sysDb.insertInto('auth_sessions').values({
+      user_id: userId, family_id: familyId, expires_at: expiresAt, revoked_at: null,
+    }).execute();
     await sysDb
       .insertInto('refresh_tokens')
       .values({
@@ -91,6 +99,19 @@ export async function issueRefreshToken(
   return { rawToken, familyId, expiresAt };
 }
 
+// Discover the immutable identity first, then serialize all mutations in
+// account → family → refresh row order, including concurrent logout-all.
+async function lockFamily(db: Kysely<Database>, tokenHash: string) {
+  const identity = await db.selectFrom('refresh_tokens').select(['user_id', 'family_id'])
+    .where('token_hash', '=', tokenHash).executeTakeFirst();
+  if (!identity) return;
+  const user = await db.selectFrom('users').select('disabled').where('id', '=', identity.user_id)
+    .forUpdate().executeTakeFirst();
+  if (!user || user.disabled) return;
+  return db.selectFrom('auth_sessions').selectAll().where('family_id', '=', identity.family_id)
+    .where('user_id', '=', identity.user_id).forUpdate().executeTakeFirst();
+}
+
 export async function rotateRefreshToken(
   dbOrToken: Kysely<Database> | string,
   oldRawToken?: string,
@@ -100,10 +121,13 @@ export async function rotateRefreshToken(
   const oldHash = hashToken(tokenToUse);
 
   const res = await withSystemContext(async (systemDb) => {
-    // 1. SELECT ... FOR UPDATE to lock the token row
+    const family = await lockFamily(systemDb, oldHash);
+    if (!family) return { error: new Error('Invalid refresh token') };
     const tokenRow = await systemDb
       .selectFrom('refresh_tokens')
       .where('token_hash', '=', oldHash)
+      .where('family_id', '=', family.family_id)
+      .where('user_id', '=', family.user_id)
       .selectAll()
       .forUpdate()
       .executeTakeFirst();
@@ -114,11 +138,7 @@ export async function rotateRefreshToken(
 
     // 2. Reuse detection: if revoked_at IS NOT NULL, revoke entire family!
     if (tokenRow.revoked_at !== null) {
-      await systemDb
-        .updateTable('refresh_tokens')
-        .set({ revoked_at: new Date() })
-        .where('family_id', '=', tokenRow.family_id)
-        .execute();
+      await revokeTokenFamily(systemDb, tokenRow.family_id);
 
       await emitAuditEvent(systemDb, {
         ...auditContext, workspaceId: null, actorId: tokenRow.user_id, action: 'auth.token.reuse_detected',
@@ -128,7 +148,7 @@ export async function rotateRefreshToken(
     }
 
     // 3. Expiration check
-    if (new Date(tokenRow.expires_at) < new Date()) {
+    if (family.revoked_at || family.expires_at <= new Date() || tokenRow.expires_at <= new Date()) {
       return { error: new Error('Expired refresh token') };
     }
 
@@ -164,6 +184,8 @@ export async function rotateRefreshToken(
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + env.JWT_REFRESH_EXPIRY_DAYS);
 
+    await systemDb.updateTable('auth_sessions').set({ expires_at: expiresAt })
+      .where('family_id', '=', family.family_id).execute();
     await systemDb
       .insertInto('refresh_tokens')
       .values({
@@ -177,6 +199,7 @@ export async function rotateRefreshToken(
     const accessToken = issueAccessToken(
       { id: user.id, email: user.email, emailVerified: user.email_verified },
       memberships,
+      family.family_id,
     );
 
     await emitAuditEvent(systemDb, {
@@ -202,6 +225,8 @@ export async function rotateRefreshToken(
 export async function revokeTokenFamily(dbOrFamilyId: Kysely<Database> | string, familyId?: string): Promise<void> {
   const targetFamilyId = typeof dbOrFamilyId === 'string' ? dbOrFamilyId : familyId!;
   return withSystemContext(async (systemDb) => {
+    await systemDb.updateTable('auth_sessions').set({ revoked_at: new Date() })
+      .where('family_id', '=', targetFamilyId).where('revoked_at', 'is', null).execute();
     await systemDb
       .updateTable('refresh_tokens')
       .set({ revoked_at: new Date() })
@@ -214,6 +239,9 @@ export async function revokeTokenFamily(dbOrFamilyId: Kysely<Database> | string,
 export async function revokeAllUserTokens(dbOrUserId: Kysely<Database> | string, userId?: string): Promise<void> {
   const targetUserId = typeof dbOrUserId === 'string' ? dbOrUserId : userId!;
   return withSystemContext(async (systemDb) => {
+    await systemDb.selectFrom('users').select('id').where('id', '=', targetUserId).forUpdate().execute();
+    await systemDb.updateTable('auth_sessions').set({ revoked_at: new Date() })
+      .where('user_id', '=', targetUserId).where('revoked_at', 'is', null).execute();
     await systemDb
       .updateTable('refresh_tokens')
       .set({ revoked_at: new Date() })
@@ -231,18 +259,21 @@ export async function revokeRefreshTokenByRaw(
   const tokenHash = hashToken(tokenToUse);
 
   return withSystemContext(async (systemDb) => {
+    const family = await lockFamily(systemDb, tokenHash);
+    if (!family || family.revoked_at || family.expires_at <= new Date()) return null;
     const tokenRow = await systemDb
       .selectFrom('refresh_tokens')
       .where('token_hash', '=', tokenHash)
-      .select(['id', 'user_id', 'family_id', 'revoked_at'])
+      .where('family_id', '=', family.family_id)
+      .where('user_id', '=', family.user_id)
+      .select(['id', 'user_id', 'family_id', 'revoked_at', 'expires_at'])
       .forUpdate()
       .executeTakeFirst();
 
     if (!tokenRow) return null;
 
-    if (tokenRow.revoked_at === null) {
-      await revokeTokenFamily(systemDb, tokenRow.family_id);
-    }
+    await revokeTokenFamily(systemDb, tokenRow.family_id);
+    if (tokenRow.revoked_at || tokenRow.expires_at <= new Date()) return null;
 
     return { userId: tokenRow.user_id, familyId: tokenRow.family_id };
   }, typeof dbOrToken === 'string' ? undefined : dbOrToken);

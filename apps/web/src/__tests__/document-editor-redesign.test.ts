@@ -2,6 +2,7 @@
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { DocumentPermissionsModal } from '../components/documents/DocumentPermissionsModal';
 import { DocumentHeader } from '../components/documents/DocumentHeader';
 import { VersionHistoryPanel, formatTriggerBadge } from '../components/documents/VersionHistoryPanel';
 import { CollaboratorAvatars } from '../components/editor/CollaboratorAvatars';
@@ -17,7 +18,7 @@ vi.mock('@/components/ui', () => ({
   useToast: () => ({
     showToast: mockShowToast,
   }),
-  Button: ({ children, onClick, disabled, loading, variant, size, className, ...props }: any) =>
+  Button: ({ children, onClick, disabled, loading, variant, size, className, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement> & { loading?: boolean; variant?: string; size?: string }) =>
     React.createElement(
       'button',
       {
@@ -30,10 +31,10 @@ vi.mock('@/components/ui', () => ({
       },
       children,
     ),
-  Input: ({ ...props }: any) => React.createElement('input', { ...props }),
-  Badge: ({ children, variant, className, ...props }: any) =>
+  Input: ({ ...props }: React.InputHTMLAttributes<HTMLInputElement>) => React.createElement('input', { ...props }),
+  Badge: ({ children, variant, className, ...props }: React.HTMLAttributes<HTMLSpanElement> & { variant?: string }) =>
     React.createElement('span', { 'data-variant': variant, className, ...props }, children),
-  Skeleton: ({ height, width, borderRadius, ...props }: any) =>
+  Skeleton: ({ height, width, borderRadius, ...props }: React.CSSProperties) =>
     React.createElement('div', {
       'data-testid': 'skeleton',
       style: { height, width, borderRadius },
@@ -160,6 +161,21 @@ describe('Phase 4: Document Editor & Version History Redesign Test Suite', () =>
       expect(container.textContent).toContain('Saved');
     });
 
+    it('distinguishes an unavailable ACL from an empty ACL and supports retry', async () => {
+      vi.spyOn(api, 'listWorkspaceMembers').mockResolvedValue({ members: [] });
+      const load = vi.spyOn(api, 'listDocumentPermissions')
+        .mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ permissions: [] });
+      await act(async () => root.render(React.createElement(DocumentPermissionsModal, {
+        workspaceId: 'ws-1', documentId: 'doc-1', onClose: vi.fn(),
+      })));
+      expect(container.textContent).not.toContain('No explicit permission overrides');
+      const retry = container.querySelector<HTMLButtonElement>('button[aria-label="Retry permissions"]');
+      expect(retry).toBeTruthy();
+      await act(async () => retry!.click());
+      expect(load).toHaveBeenCalledTimes(2);
+      expect(container.textContent).toContain('No explicit permission overrides');
+    });
+
     it('renders accurate dynamic synchronization states without lying to user', () => {
       const states = [
         { state: 'saving' as const, text: 'Saving...' },
@@ -186,6 +202,8 @@ describe('Phase 4: Document Editor & Version History Redesign Test Suite', () =>
           );
         });
         expect(container.textContent).toContain(text);
+        const checkpoint = container.querySelector<HTMLButtonElement>('button[aria-label="Save Version"]');
+        expect(checkpoint?.disabled).toBe(state !== 'saved');
       }
     });
 

@@ -1,3 +1,4 @@
+import { sessionScope } from './fixtures/session';
 import { liveEdit } from './fixtures/live-edit';
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import http from 'http';
@@ -155,7 +156,7 @@ describe('Document Versioning Integration Tests', () => {
   it('lists document versions ordered newest first and retrieves specific version', async () => {
     if (!isDbConnected) return;
 
-    const scopedEditor = createScopedDb(editorId);
+    const scopedEditor = sessionScope(editorToken);
 
     // Update document to V2 content and create second checkpoint
     await request(app)
@@ -254,7 +255,7 @@ describe('Document Versioning Integration Tests', () => {
     if (!isDbConnected) return;
 
     const scopedAdmin = createScopedDb(adminId);
-    const scopedEditor = createScopedDb(editorId);
+    const scopedEditor = sessionScope(editorToken);
 
     // Create a doc and archive it
     const docToArchive = await createDocument(scopedAdmin, {
@@ -274,7 +275,7 @@ describe('Document Versioning Integration Tests', () => {
   it('handles concurrent version creation producing monotonically increasing version numbers', async () => {
     if (!isDbConnected) return;
 
-    const scopedEditor = createScopedDb(editorId);
+    const scopedEditor = sessionScope(editorToken);
 
     const doc = await createDocument(scopedEditor, {
       workspaceId: workspaceAId,
@@ -298,7 +299,7 @@ describe('Document Versioning Integration Tests', () => {
     if (!isDbConnected) return;
 
     const scopedAdmin = createScopedDb(adminId);
-    const scopedEditor = createScopedDb(editorId);
+    const scopedEditor = sessionScope(editorToken);
 
     // Create a doc, create a version checkpoint, then archive it
     const docArchived = await createDocument(scopedAdmin, {
@@ -328,7 +329,7 @@ describe('Document Versioning Integration Tests', () => {
   it('fails safely when attempting to restore non-existent version', async () => {
     if (!isDbConnected) return;
 
-    const scopedEditor = createScopedDb(editorId);
+    const scopedEditor = sessionScope(editorToken);
 
     await expect(
       restoreVersion(scopedEditor, workspaceAId, docA1Id, 9999, editorId)
@@ -369,7 +370,7 @@ describe('Document Versioning Integration Tests', () => {
   it('restores version on an ACTIVE room without deadlocking and updates live CRDT state', async () => {
     if (!isDbConnected) return;
 
-    const scopedOwner = createScopedDb(ownerId);
+    const scopedOwner = sessionScope(ownerToken);
     const activeDoc = await createDocument(scopedOwner, {
       workspaceId: workspaceAId,
       title: 'Active Room Test Doc',
@@ -414,7 +415,7 @@ describe('Document Versioning Integration Tests', () => {
   it('fails closed when collab server is unreachable, refusing silent room-less fallback', async () => {
     if (!isDbConnected) return;
 
-    const scopedOwner = createScopedDb(ownerId);
+    const scopedOwner = sessionScope(ownerToken);
     const failDoc = await createDocument(scopedOwner, {
       workspaceId: workspaceAId,
       title: 'Fail Closed Doc',
@@ -444,7 +445,7 @@ describe('Document Versioning Integration Tests', () => {
   it('fails closed when snapshot storage fails, refusing corrupt null-snapshot versions', async () => {
     if (!isDbConnected) return;
 
-    const scopedOwner = createScopedDb(ownerId);
+    const scopedOwner = sessionScope(ownerToken);
     const doc = await createDocument(scopedOwner, {
       workspaceId: workspaceAId,
       title: 'Snapshot Fail Doc',
@@ -509,7 +510,7 @@ describe('Document Versioning Integration Tests', () => {
   it('serializes room-less restore with concurrent room creation: connecting client hydrates restored state, never stale state', async () => {
     if (!isDbConnected) return;
 
-    const scopedOwner = createScopedDb(ownerId);
+    const scopedOwner = sessionScope(ownerToken);
     const doc = await createDocument(scopedOwner, {
       workspaceId: workspaceAId,
       title: 'TOCTOU Concurrency Test Doc',

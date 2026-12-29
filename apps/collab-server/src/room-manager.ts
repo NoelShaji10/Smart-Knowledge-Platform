@@ -1,3 +1,4 @@
+import { observe } from '@knowledge/config';
 import { sendProtected } from './access-dispatch';
 import type { VersionGuard } from './version-authority';
 import { randomUUID } from 'node:crypto';
@@ -21,6 +22,7 @@ import {
   priorOperation,
   readMetadata,
   recoveryGeneration,
+  confirmedDigest,
   extractXmlText,
   getAuthoritativeDefaultType,
 } from './snapshot-service';
@@ -33,6 +35,8 @@ export const PERSISTENCE_STATUS_PERSISTING = 1;
 export const PERSISTENCE_STATUS_ERROR = 2;
 
 export interface ClientConnection {
+  sessionId?: string;
+  accessExpiresAt?: number;
   id: string;
   ws: WebSocket;
   userId: string;
@@ -63,6 +67,8 @@ export interface Room {
   connections: Set<ClientConnection>;
   unbindDocListener?: () => void;
   debounceTimer?: NodeJS.Timeout | null;
+  dirtySince?: number;
+  recoveryDueAt?: number;
   lastActiveUserId?: string;
   lastWriterId?: string;
   isClosing?: boolean;
@@ -87,7 +93,7 @@ export function broadcastPersistence(
   errorMsg?: string
 ): void {
   for (const conn of room.connections) {
-    sendPersistence(conn, status, seq, errorMsg, recoveryGeneration(room.doc));
+    sendPersistence(conn, status, seq, errorMsg, recoveryGeneration(room.doc), confirmedDigest(room.doc));
   }
 }
 
@@ -96,7 +102,8 @@ export function sendPersistence(
   status: number,
   seq: number,
   errorMsg?: string,
-  generation = 0
+  generation = 0,
+  digest?: Uint8Array
 ): void {
   if (conn.ws.readyState === 1 /* WebSocket.OPEN */) {
     const encoder = encoding.createEncoder();
@@ -109,6 +116,7 @@ export function sendPersistence(
     if (conn.revisionAcks && status === PERSISTENCE_STATUS_PERSISTED) {
       encoding.writeVarUint(encoder, conn.committedRevision ?? 0);
       encoding.writeVarUint(encoder, generation);
+      if (digest) encoding.writeVarUint8Array(encoder, digest);
     }
     sendProtected(conn, encoding.toUint8Array(encoder));
   }
@@ -128,6 +136,22 @@ export function persistenceHealth() {
   };
 }
 
+export function sampleRooms() {
+  const now = performance.now();
+  let oldest = 0, dirty = 0, retrying = 0;
+  for (const room of rooms.values()) {
+    if (room.retryTimer) retrying++;
+    if (room.dirtySince === undefined) continue;
+    dirty++;
+    oldest = Math.max(oldest, now - room.dirtySince);
+  }
+  observe('dirty', dirty);
+  observe('retrying', retrying);
+  observe('oldestDirtyMs', oldest);
+  observe('rooms', rooms.size);
+  observe('blocked', persistenceHealth().blocked);
+}
+
 export function admissionBlocked() {
   const stats = persistenceHealth();
   return stats.isolated + stats.blocked >= 128 ||
@@ -141,6 +165,10 @@ function cancelRetry(room: Room) {
 
 function retry(room: Room) {
   if (room.retryTimer || rooms.get(room.documentId) !== room) return;
+  // A dirty update during an unsuccessful PUT must not bypass retry backoff.
+  if (room.debounceTimer) clearTimeout(room.debounceTimer);
+  room.debounceTimer = null;
+  observe('saveRetry');
   room.failed = true;
   const attempt = room.retryAttempt ?? 0;
   room.retryAttempt = Math.min(8, attempt + 1);
@@ -167,6 +195,10 @@ export function acknowledge(room: Room, seq: number, updates: ReturnType<typeof 
     room.failed = false;
     room.retryAttempt = 0;
   }
+  if (room.dirtySince !== undefined && seq >= room.docSeq) {
+    observe('saveAckMs', performance.now() - room.dirtySince);
+    room.dirtySince = undefined;
+  }
   room.lastPersistedSeq = seq;
   for (const [conn, revision] of updates) conn.committedRevision = revision;
   broadcastPersistence(room, PERSISTENCE_STATUS_PERSISTED, seq);
@@ -177,7 +209,7 @@ export function sendCurrentPersistence(room: Room, conn: ClientConnection) {
   const status = room.failed ? PERSISTENCE_STATUS_ERROR :
     pending ? PERSISTENCE_STATUS_PERSISTING : PERSISTENCE_STATUS_PERSISTED;
   sendPersistence(conn, status, room.docSeq, room.failed ? 'Persistence retry pending' : undefined,
-    recoveryGeneration(room.doc));
+    recoveryGeneration(room.doc), confirmedDigest(room.doc));
 }
 
 export function evictRoom(room: Room, reason = 'Document superseded'): void {
@@ -193,6 +225,7 @@ export function evictRoom(room: Room, reason = 'Document superseded'): void {
   room.connections.clear();
   if (room.docSeq > Math.max(0, room.lastPersistedSeq) || room.finalOperation) {
     // Never publish an old owner's pending changes against a newer generation.
+    observe('isolated');
     isolated.add(room);
     console.error('[collab-server] Dirty room isolated after ownership loss', room.documentId);
   } else {
@@ -275,15 +308,15 @@ export function queueRoomPersistence(room: Room): Promise<void> {
 
         acknowledge(room, seqToPersist, updates);
       });
-    } catch (err: any) {
-      console.error(`[collab-server] Snapshot error for ${room.documentId}:`, err);
+    } catch (err) {
+      console.error('[collab-server] Snapshot failed');
       const errorMsg = err instanceof Error ? err.message : 'Snapshot error';
       broadcastPersistence(room, PERSISTENCE_STATUS_ERROR, seqToPersist, errorMsg);
 
       // Blocker 3 & Finding 4: Handle snapshot persistence failures
       const isStaleToken =
-        err instanceof StaleFencingTokenError || err?.name === 'StaleFencingTokenError';
-      const isLockLost = err instanceof LockLostError || err?.name === 'LockLostError';
+        err instanceof StaleFencingTokenError || (err as { name?: string })?.name === 'StaleFencingTokenError';
+      const isLockLost = err instanceof LockLostError || (err as { name?: string })?.name === 'LockLostError';
 
       if (isStaleToken || isLockLost) {
         // Only suppress room eviction for StaleFencingTokenError if the room itself advanced its generation/token
@@ -424,6 +457,7 @@ export function installRoom(documentId: string, doc: Y.Doc, fencingToken?: numbe
 
   const onDocUpdate = (update: Uint8Array, origin: unknown) => {
     if (connections.has(origin as ClientConnection)) newRoom.lastWriterId = (origin as ClientConnection).userId;
+    newRoom.dirtySince ??= performance.now();
     newRoom.docSeq = (newRoom.docSeq || 0) + 1;
 
     const encoder = encoding.createEncoder();
@@ -438,10 +472,15 @@ export function installRoom(documentId: string, doc: Y.Doc, fencingToken?: numbe
     }
 
     if (newRoom.replica) return newRoom.replica.update(update, origin);
-    // Schedule debounced recovery snapshot
+    // Each burst gets one monotonic deadline. Reserve one second of the
+    // healthy five-second capture target for the lease and metadata reads.
     if (newRoom.retryTimer) return;
+    const now = performance.now();
     if (newRoom.debounceTimer) {
+      if (now >= newRoom.recoveryDueAt!) return;
       clearTimeout(newRoom.debounceTimer);
+    } else {
+      newRoom.recoveryDueAt = now + 4000;
     }
     const env = getEnv();
     const debounceMs = env.SNAPSHOT_DEBOUNCE_MS || 2000;
@@ -450,7 +489,7 @@ export function installRoom(documentId: string, doc: Y.Doc, fencingToken?: numbe
       queueRoomPersistence(newRoom).catch(() => {
         // Error already broadcast and logged
       });
-    }, debounceMs);
+    }, Math.min(debounceMs, newRoom.recoveryDueAt! - now));
   };
 
   doc.on('update', onDocUpdate);
@@ -485,7 +524,7 @@ export function removeConnectionFromRoom(room: Room, conn: ClientConnection): vo
 
 export function removeRoomIfEmpty(documentId: string, lastUserId?: string): Promise<void> {
   const room = rooms.get(documentId);
-  if (!room || room.replica || room.connections.size) return Promise.resolve();
+  if (!room || room.replica || room.connections.size || room.isRestoring) return Promise.resolve();
   if (room.finalizing) return room.finalizing;
   if (lastUserId) room.lastActiveUserId = lastUserId;
   cancelRetry(room);
@@ -519,7 +558,7 @@ async function finalizeRoom(room: Room) {
         return;
       }
       if (room.finalOperation?.seq !== seq) {
-        room.finalOperation = { id: randomUUID(), seq, actor: room.lastWriterId ?? room.lastActiveUserId };
+        room.finalOperation = { id: randomUUID(), seq, actor: room.lastWriterId };
       }
       const operation = room.finalOperation;
       // W1 publishes the recovery object and history in this single transaction.
@@ -539,7 +578,7 @@ async function finalizeRoom(room: Room) {
       evictRoom(room);
     } else if (rooms.get(id) === room) {
       // Even a lease acquisition failure needs a final retry, not a background-only save.
-      room.finalOperation ??= { id: randomUUID(), seq: room.docSeq, actor: room.lastWriterId ?? room.lastActiveUserId };
+      room.finalOperation ??= { id: randomUUID(), seq: room.docSeq, actor: room.lastWriterId };
       retry(room);
       console.error('[collab-server] Final persistence blocked, retry scheduled', id);
     }
@@ -589,10 +628,10 @@ export function clearAllRooms(): void {
   isolated.clear();
 }
 
-function cloneXmlNode(node: any): Y.XmlElement | Y.XmlText {
-  if (node instanceof Y.XmlText || node?.constructor?.name === 'XmlText' || node?.nodeName === undefined) {
+function cloneXmlNode(node: Y.XmlElement | Y.XmlText | Y.XmlHook): Y.XmlElement | Y.XmlText {
+  if (node instanceof Y.XmlText || node?.constructor?.name === 'XmlText' || !('nodeName' in node)) {
     const cloned = new Y.XmlText();
-    if (typeof node.toDelta === 'function') {
+    if ('toDelta' in node && typeof node.toDelta === 'function') {
       const delta = node.toDelta();
       if (Array.isArray(delta) && delta.length > 0) {
         cloned.applyDelta(delta);
@@ -611,7 +650,7 @@ function cloneXmlNode(node: any): Y.XmlElement | Y.XmlText {
     el.setAttribute(k, v as string);
   }
   const children: (Y.XmlElement | Y.XmlText)[] = [];
-  const childNodes: any[] = typeof node.toArray === 'function'
+  const childNodes = typeof node.toArray === 'function'
     ? node.toArray()
     : (typeof node.length === 'number' ? Array.from({ length: node.length }, (_, i) => node.get(i)) : []);
   for (const child of childNodes) {
@@ -683,7 +722,7 @@ export function applyHistoricalDocToRoomDoc(targetDoc: Y.Doc, sourceDoc: Y.Doc):
     targetFrag.delete(0, targetFrag.length);
     const clonedChildren: (Y.XmlElement | Y.XmlText)[] = [];
     for (let i = 0; i < sourceFrag.length; i++) {
-      const child = sourceFrag.get(i) as any;
+      const child = sourceFrag.get(i);
       clonedChildren.push(cloneXmlNode(child));
     }
     if (clonedChildren.length > 0) {
@@ -719,9 +758,9 @@ export function applyHistoricalDocToRoomDoc(targetDoc: Y.Doc, sourceDoc: Y.Doc):
     } else if (targetType instanceof Y.Array) {
       const s = sourceDoc.getArray(name);
       targetType.delete(0, targetType.length);
-      const items: any[] = [];
+      const items: unknown[] = [];
       for (let i = 0; i < s.length; i++) {
-        const item = s.get(i) as any;
+        const item = s.get(i) as { clone?: () => unknown } | null;
         items.push(typeof item?.clone === 'function' ? item.clone() : item);
       }
       if (items.length > 0) {
@@ -733,15 +772,15 @@ export function applyHistoricalDocToRoomDoc(targetDoc: Y.Doc, sourceDoc: Y.Doc):
         targetType.delete(k);
       }
       for (const [k, v] of s.entries()) {
-        const val = v as any;
+        const val = v as { clone?: () => unknown } | null;
         targetType.set(k, typeof val?.clone === 'function' ? val.clone() : val);
       }
     } else if (targetType instanceof Y.XmlFragment) {
       const s = sourceDoc.getXmlFragment(name);
       targetType.delete(0, targetType.length);
-      const children: any[] = [];
+      const children: (Y.XmlElement | Y.XmlText)[] = [];
       for (let i = 0; i < s.length; i++) {
-        const child = s.get(i) as any;
+        const child = s.get(i);
         children.push(cloneXmlNode(child));
       }
       if (children.length > 0) {
@@ -767,8 +806,8 @@ export interface RestoreDocumentOptions extends LockOptions {
 /**
  * Restore a document to a historical version.
  * Unified under withDocumentLock:
- * - If room is active in memory: mutates room.doc, broadcasts sync updates to connected clients,
- *   flushes persistence via T3 pipeline, and records the new checkpoint.
+ * - Pause local edits, save admitted changes, publish the selected version,
+ *   then retire old sockets. Clients hydrate on a fresh connection.
  * - If room is not active: updates MinIO recovery snapshot (so any future/waiting getOrCreateRoom hydrates
  *   the restored state), updates PostgreSQL, and records the new checkpoint.
  * Any client attempting to create/hydrate the room during restore is blocked on withDocumentLock until
@@ -779,7 +818,7 @@ export async function restoreDocument(
   versionNumber: number,
   userId: string,
   options?: RestoreDocumentOptions
-): Promise<{ document: any; newVersion: any }> {
+) {
   // Await any in-flight persistence before acquiring document lock to prevent distributed deadlocks
   const preRoom = rooms.get(documentId);
   if (preRoom?.inFlightPersistence) {
@@ -823,6 +862,8 @@ export async function restoreDocument(
     const candidate = new Y.Doc();
     const room = rooms.get(documentId);
     let committed = false;
+    let hadPeers = false;
+    let priorEpoch: number | undefined;
     try {
       if (bytes?.length) {
         try {
@@ -840,38 +881,68 @@ export async function restoreDocument(
       lockContext.assertLockValid();
       const capturedSeq = room?.docSeq;
       if (room && !room.replica) {
+        hadPeers = room.connections.size > 0;
         room.isRestoring = true;
         room.persistenceGeneration = (room.persistenceGeneration ?? 0) + 1;
+        if (room.debounceTimer) clearTimeout(room.debounceTimer);
+        room.debounceTimer = null;
+        // Reuse the lease. Waiting for another queued save here would deadlock.
+        if (room.docSeq > Math.max(0, room.lastPersistedSeq)) {
+          const updates = captureUpdates(room);
+          await persistRecoverySnapshot(documentId, room.doc, lockContext, undefined, room.lastWriterId);
+          await lockContext.verifyOwnership();
+          acknowledge(room, capturedSeq!, updates);
+          if (room.docSeq !== capturedSeq) throw new Error('Room changed while preparing restore');
+        }
         // Build the exact live CRDT transaction off-room. Apply the same structs only after commit.
         Y.applyUpdate(candidate, Y.encodeStateAsUpdate(room.doc));
         candidate.transact(() => applyHistoricalDocToRoomDoc(candidate, historical));
+        const before = await readMetadata(documentId);
+        if (!before) throw new Error('Document not found');
+        priorEpoch = Number(before.restore_epoch ?? 0);
       }
       const restored = room && !room.replica ? candidate : historical;
       const result = await publishSnapshot(documentId, restored, lockContext, {
         ...history, title: versionRow.title || 'Untitled',
+        authorize: async db => {
+          await history.authorize?.(db);
+          if (room && !room.replica && room.docSeq !== capturedSeq) {
+            throw new Error('Room changed while preparing restore');
+          }
+        },
       }, lockContext.fencingToken, room?.doc ?? restored);
       committed = true;
       await lockContext.verifyOwnership();
       if (room && !room.replica) {
-        const changedDuringRestore = room.docSeq !== capturedSeq;
+        if (room.docSeq !== capturedSeq) throw new Error('Room changed during restore commit');
         Y.applyUpdate(room.doc, Y.encodeStateAsUpdate(candidate));
-        // A concurrent local update is absent from the staged bytes. Leave the
-        // normal debounce active until the combined state has its own commit.
-        if (!changedDuringRestore) {
-          if (room.debounceTimer) clearTimeout(room.debounceTimer);
-          room.debounceTimer = null;
-          room.queuedPersistenceSeq = null;
-          acknowledge(room, room.docSeq, []);
-        }
+        room.queuedPersistenceSeq = null;
+        acknowledge(room, room.docSeq, []);
+        for (const peer of room.connections) peer.editHandle = undefined;
+        evictRoom(room);
       }
       return result;
     } catch (err) {
-      if (room && !room.replica && (committed || err instanceof StaleFencingTokenError || err instanceof LockLostError)) {
-        evictRoom(room, 'Document superseded');
+      if (room && !room.replica) {
+        // COMMIT can succeed even if its response is lost. Do not resume
+        // the old room unless PostgreSQL still confirms its epoch.
+        let retire = committed || err instanceof StaleFencingTokenError || err instanceof LockLostError;
+        if (!retire && priorEpoch !== undefined) {
+          const current = await readMetadata(documentId).catch(() => undefined);
+          retire = !current || Number(current.restore_epoch ?? 0) !== priorEpoch;
+        }
+        if (retire) evictRoom(room);
       }
       throw err;
     } finally {
-      if (room) room.isRestoring = false;
+      if (room?.isRestoring && !room.replica) {
+        room.isRestoring = false;
+        if (rooms.get(documentId) === room && !committed) {
+          if (hadPeers && !room.connections.size && !room.finalizing) {
+            void removeRoomIfEmpty(documentId).catch(() => { /* finalization owns retries */ });
+          } else if (room.docSeq > room.lastPersistedSeq) retry(room);
+        }
+      }
       historical.destroy();
       candidate.destroy();
     }

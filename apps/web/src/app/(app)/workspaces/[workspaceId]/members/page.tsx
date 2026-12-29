@@ -44,13 +44,16 @@ function renderDeliveryStatusBadge(inv: WorkspaceInvitation) {
 
   switch (deliveryStatus) {
     case 'accepted_by_provider':
-      return <Badge variant="success">Email Sent</Badge>;
+      return <Badge variant="success">Accepted by provider</Badge>;
     case 'queued':
       return <Badge variant="warning">Queued</Badge>;
     case 'processing':
       return <Badge variant="info">Sending...</Badge>;
     case 'failed':
     case 'permanently_failed': {
+      if (inv.email_failure_reason === 'SMTP_OUTCOME_UNKNOWN') {
+        return <Badge variant="warning">Delivery unknown. Check with an operator before resending.</Badge>;
+      }
       const reason = formatDeliveryError(inv.email_failure_reason);
       return (
         <Badge variant="danger" title={reason}>
@@ -360,7 +363,7 @@ export default function WorkspaceMembersPage({
         resendTarget.email_delivery_status === 'failed' ||
         resendTarget.email_delivery_status === 'permanently_failed';
       showToast(
-        isFailed ? 'Email delivery retried' : 'Invitation replaced and email sent',
+        isFailed ? 'Email retry queued' : 'Invitation replaced and email queued',
         'success',
       );
       setResendTarget(null);
@@ -703,7 +706,7 @@ export default function WorkspaceMembersPage({
                           {inv.email_sent_at && (
                             <>
                               <span>•</span>
-                              <span>Email sent {formatDate(inv.email_sent_at)}</span>
+                              <span>Provider accepted {formatDate(inv.email_sent_at)}</span>
                             </>
                           )}
                           {(inv.email_delivery_status === 'failed' ||

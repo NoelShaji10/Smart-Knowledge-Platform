@@ -59,6 +59,33 @@ describe('Security Requirement 4: Real Runtime Database Role & RLS Verification'
     expect(res.rows[0].current_user).toBe('knowledge_app');
   });
 
+  it('denies runtime ownership and destructive privileges over the migration ledger', async () => {
+    if (!isDbConnected) return;
+    const result = await getPgPool().query(`
+      SELECT pg_has_role(current_user, relowner, 'MEMBER') AS owns,
+        has_table_privilege(current_user, oid, 'TRUNCATE,TRIGGER,REFERENCES') AS destructive
+      FROM pg_class WHERE oid = 'public.schema_migrations'::regclass
+    `);
+    expect(result.rows).toEqual([{ owns: false, destructive: false }]);
+  });
+
+  it.each([
+    'SELECT id FROM public.schema_migrations LIMIT 0',
+    'INSERT INTO public.schema_migrations (id) VALUES (gen_random_uuid()::text)',
+    'UPDATE public.schema_migrations SET applied_at = now() WHERE false',
+    'DELETE FROM public.schema_migrations WHERE false',
+  ])('rejects ledger access as runtime in a rolled-back transaction — %s', async statement => {
+    if (!isDbConnected) return;
+    const client = await getPgPool().connect();
+    try {
+      await client.query('BEGIN');
+      await expect(client.query(statement)).rejects.toMatchObject({ code: '42501' });
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+    }
+  });
+
   it('verifies that runtime role knowledge_app has rolbypassrls = false in pg_roles', async () => {
     if (!isDbConnected) {
       if (process.env.CI || process.env.REQUIRE_DB) {

@@ -1,0 +1,32 @@
+# Phase 4 decisions for owner review
+
+29 December 2026 · Proposed · No implementation authority recorded
+
+[Implementation plan](PHASE_4_IMPLEMENTATION_PLAN.md) · [Progress](PHASE_4_PROGRESS.md) · [Handoff](PHASE_4_HANDOFF.md)
+
+The owner accepted Phase 3A and requested a plan for native ingestion, search and embeddings. These recommendations are pending under [AGENTS.md](AGENTS.md) Rule 1. Record each disposition before its dependent work. Approval of this plan alone grants no provider spending, data transfer, model downloads, production access or deployment.
+
+## Decisions that affect implementation
+
+| ID and first dependency | Recommended option A | Alternative and consequence |
+|---|---|---|
+| D4.1 · Search surface, K02 | Use the architecture Appendix A GET endpoint, explicit workspaceId and q, authenticated user derived from the session, active documents only, top 20 by default, limit 1–50. Return plain excerpts and document links. Escape all text. Omit raw queries from every log, trace, metric, cache and navigation history. | If ingress cannot suppress query strings, review a POST contract before enabling search there. GET is the published contract. Including archived items would require a separate discovery policy because 0017 can still permit reading them. |
+| D4.2 · Durable indexing state, K03 | Approve a narrow additive PostgreSQL record per workspace and document for desired and confirmed state, pending removal and bounded retries. Store identities, generation, title digest, access marker, model and chunk format, chunk count and completion evidence. Retain minimal cleanup identity across hard deletes. Use existing pg-boss and a bounded worker reconciliation pass, following the invitation recovery precedent. No new service. | A manual full reindex alone recovers selected outages but cannot close the lost-send window or reliably show per-document indexing state. If declining the record, review an equivalent recovery design before K03. |
+| D4.3 · Queue and point contracts, K03 | Preserve all Rule 3 identities. Reconcile the current version-qualified index singleton with the document singleton in architecture §6 by using document-level coalescing after the desired-state record is durable. Keep the generation comparison and logical key distinct from queue admission. Use deterministic UUIDv5 with document UUID as namespace and canonical zero-based decimal index as name. Approve additional generation and model/chunk-format payload markers for stale-result rejection. | Keep version-qualified admission as an explicitly documented exception. It increases obsolete work. An alternate point mapping requires a compatibility and rebuild plan. Never change a populated collection in place. |
+| D4.4 · Embedding boundary, K04 | Start with synthetic data, isolated local Qdrant and a deterministic local LiteLLM-compatible test double. Then require a separately authorized real LiteLLM embedding run using synthetic data, a fixed alias, model identity, dimension, input and spend caps, and no provider fallback to another embedding space. Keep the checked-in 1536-dimensional cosine contract if the model matches. | Use a separately approved local model via the architecture §15 LiteLLM route. Verify availability, model revision, tokenizer and actual dimension before selecting a fresh isolated collection. No implicit download, provider key or fallback. A double cannot establish semantic quality or real latency. |
+| D4.5 · Content and retention, K05 | Use the existing committed SQL text projection after fidelity checks. Embed body chunks only. Title changes update FTS and vector metadata. Keep the §6 text-bearing job and §4 payload internal, bound size and retention, restrict queue and vector access, and redact failure records. No raw query analytics. Delete only provably obsolete derived points under §7, including tail, archive and hard-delete cases. Retain all MinIO recovery and history objects. | Rehydrate chunk text in the worker or remove stored vector text to reduce duplication. This changes the documented job or payload contract and needs review. Without a retention decision, use synthetic fixtures only. |
+| D4.6 · Freshness and latency, K05 | Preserve the PRD target of less than 5 seconds from edit to visibility in each search path. Test quiet and continuous edits. First measure pickup, batching and provider time. If the four-second capture deadline leaves too little budget, review a tighter capture deadline against storage and collaboration tests before changing A07. | Relaxing the target to start at persistence or treating lexical success as semantic success requires an explicit PRD revision. Do not silently change the clock or threshold. |
+
+## Fixed constraints and release conditions
+
+- PostgreSQL RLS and effective access remain authoritative. Filters for both workspace and permitted user apply to every vector search. No raw vector hits reach clients. Search excludes stale or unverifiable content even when that reduces recall. Failure of the authorization database closes the request.
+- Retain Phase 2 recovery generation and history semantics, session termination, publication ordering, mandatory ticket authentication, single collaboration process and the core-only readiness contract. No new ORM, service, event bus or public diagnostics.
+- The initial proposal uses the existing gateway and packages. If a compliant tokenizer or UUID implementation needs a new dependency, show the gap, exact package, license, version and build impact before requesting a scoped exception. No dependencies are approved here.
+- Architecture §11 lists AI Q&A and suggestion events. Keep existing lifecycle and permission audits intact. Before activating a real model, agree how FR-13 applies to embedding requests, including retry attribution and retention. Recommended evidence is a bounded, content-free batch outcome with model, counts, actor or system attribution, and operational cost totals. Any change to persistent audit actions requires separate schema and policy review.
+- A feature-enabled release must add provider privacy, queue and vector retention, remote access, rebuild time, query-log redaction, costs and capacity evidence to the existing [Phase 3B checklist](PHASE_3B_RELEASE_CHECKLIST.md). All operational gates remain open.
+
+## Decision history
+
+| Date | Record | Effect |
+|---|---|---|
+| 29 December 2026 | Phase 4 planning requested | No K01–K10 workstream started. D4.1–D4.6 pending. |

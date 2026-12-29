@@ -99,7 +99,7 @@ export async function saveRecoverySnapshot(
         err.$metadata?.httpStatusCode === 404;
       if (!isNotFound) {
         // Safe warning on transient check failure
-        console.warn(`[storage] HeadObject check warning for ${key}: ${err?.message}`);
+        console.warn('[storage] HeadObject check failed');
       }
     }
   }

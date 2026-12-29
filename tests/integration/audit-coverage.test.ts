@@ -9,6 +9,7 @@ import { createApiApp } from '../../apps/api-server/src/app';
 import { runMigrations, getSystemDb, withSystemContext } from '@knowledge/database';
 import { registerUser, loginUser } from '@knowledge/auth';
 import { createWorkspace } from '../../apps/api-server/src/lib/workspace-service';
+import { getOrCreateRoom, removeRoomIfEmpty } from '../../apps/collab-server/src/room-manager';
 
 describe('LOW 7: Audit Coverage (Workspace Deletion & Refresh Events)', () => {
   const app = createApiApp();
@@ -41,6 +42,24 @@ describe('LOW 7: Audit Coverage (Workspace Deletion & Refresh Events)', () => {
     } catch {
       isDbConnected = false;
     }
+  });
+
+  it.each([false, true])('does not invent an actor for system session history (disconnect hint %s)', async hint => {
+    expect(isDbConnected).toBe(true);
+    const { id } = await createDocument(createScopedDb(ownerUser.id), {
+      workspaceId, createdBy: ownerUser.id, title: 'Maintenance', contentText: '',
+    });
+    const room = await getOrCreateRoom(id);
+    room.doc.getText('default').insert(0, 'System update');
+    await removeRoomIfEmpty(id, hint ? ownerUser.id : undefined);
+    await withSystemContext(async db => {
+      const events = await db.selectFrom('audit_events').select('actor_id')
+        .where('resource_id', '=', id).where('action', '=', 'document.version.created').execute();
+      expect(events).toEqual([{ actor_id: null }]);
+      const versions = await db.selectFrom('document_versions').select('created_by')
+        .where('document_id', '=', id).where('trigger', '=', 'session_end').execute();
+      expect(versions).toEqual([{ created_by: null }]);
+    });
   });
 
   it('rolls back document creation on failure before or after audit insert', async () => {

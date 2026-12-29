@@ -5,6 +5,9 @@ import { createApiApp } from '../../apps/api-server/src/app';
 import { runMigrations, getSystemDb, withSystemContext } from '@knowledge/database';
 import { getRedisClient } from '@knowledge/redis';
 import * as emailModule from '@knowledge/email';
+import { loginUser, registerUser, rotateRefreshToken, verifyAccessToken, issueAccessToken } from '@knowledge/auth';
+import * as database from '@knowledge/database';
+import { randomUUID } from 'node:crypto';
 
 describe('Auth Flow & Session Persistence Integration Tests', () => {
   const app = createApiApp();
@@ -140,6 +143,7 @@ describe('Auth Flow & Session Persistence Integration Tests', () => {
       .set('Cookie', [refreshCookie]);
 
     expect(refreshRes.status).toBe(200);
+    refreshCookie = refreshRes.get('Set-Cookie')?.find((c: string) => c.startsWith('refreshToken=')) || '';
     accessToken = refreshRes.body.accessToken;
 
     const wsRes = await request(app)
@@ -199,6 +203,76 @@ describe('Auth Flow & Session Persistence Integration Tests', () => {
     expect(getRes.status).toBe(200);
     expect(getRes.body.document.title).toBe('Updated Persistent Title');
     expect(getRes.body.document.content_text).toBe('<p>Updated Rich Text Content</p>');
+  });
+
+  it('limits account disable to the operator and never restores terminated families', async () => {
+    expect(isDbConnected).toBe(true);
+    const credentials = { email: randomUUID() + '@example.com', password: testPassword };
+    const user = await registerUser({ ...credentials, displayName: 'Disable test' });
+    const sessions = await Promise.all([loginUser(credentials), loginUser(credentials)]);
+    await expect(withSystemContext(db => db.updateTable('users').set({ disabled: true })
+      .where('id', '=', user.id).execute())).rejects.toMatchObject({ code: '42501' });
+    const operator = database.getMigrationPgPool();
+    const setDisabled = (value: boolean) => operator.query('UPDATE users SET disabled=$1 WHERE id=$2', [value, user.id]);
+    await setDisabled(true);
+    try {
+      await expect(loginUser(credentials)).rejects.toThrow('Invalid email or password');
+      const state = await operator.query(`
+        SELECT (SELECT count(*)::int FROM auth_sessions WHERE user_id=$1 AND revoked_at IS NULL) AS sessions,
+               (SELECT count(*)::int FROM refresh_tokens WHERE user_id=$1 AND revoked_at IS NULL) AS tokens
+      `, [user.id]);
+      expect(state.rows[0]).toEqual({ sessions: 0, tokens: 0 });
+    } finally { await setDisabled(false); }
+    for (const session of sessions) {
+      await request(app).get('/api/v1/auth/me').set('Authorization', 'Bearer ' + session.accessToken).expect(401);
+      await expect(rotateRefreshToken(session.rawRefreshToken)).rejects.toThrow();
+    }
+    const fresh = await loginUser(credentials);
+    await request(app).get('/api/v1/auth/me').set('Authorization', 'Bearer ' + fresh.accessToken).expect(200);
+  });
+
+  it('keeps one rolling family and fails closed on legacy credentials, expiry or an unavailable gate', async () => {
+    expect(isDbConnected).toBe(true);
+    const credentials = { email: randomUUID() + '@example.com', password: testPassword };
+    const user = await registerUser({ ...credentials, displayName: 'Expiry test' });
+    const first = await loginUser(credentials);
+    const family = verifyAccessToken(first.accessToken).sid;
+    const me = (token: string) => request(app).get('/api/v1/auth/me').set('Authorization', 'Bearer ' + token);
+    await me(issueAccessToken(user)).expect(401);
+    const setExpiry = (expires_at: Date) => withSystemContext(db => db.updateTable('auth_sessions')
+      .set({ expires_at }).where('family_id', '=', family).execute());
+    await setExpiry(new Date(Date.now() + 60000));
+    const rotated = await rotateRefreshToken(first.rawRefreshToken);
+    expect(verifyAccessToken(rotated.accessToken).sid).toBe(family);
+    const row = await withSystemContext(db => db.selectFrom('auth_sessions').select('expires_at')
+      .where('family_id', '=', family).executeTakeFirstOrThrow());
+    expect(row.expires_at).toEqual(rotated.expiresAt);
+    expect(row.expires_at.getTime()).toBeGreaterThan(Date.now() + 60000);
+    const unavailable = vi.spyOn(database, 'lockActiveSession').mockRejectedValueOnce(new Error('unavailable'));
+    try { await me(rotated.accessToken).expect(503); } finally { unavailable.mockRestore(); }
+    await setExpiry(new Date(0));
+    await me(rotated.accessToken).expect(401);
+    await expect(rotateRefreshToken(rotated.rawRefreshToken)).rejects.toThrow('Expired');
+  });
+
+  it.each(['logout', 'logout-all', 'reuse'])('enforces %s on issued access tokens across two devices', async action => {
+    expect(isDbConnected).toBe(true);
+    const credentials = { email: randomUUID() + '@example.com', password: testPassword };
+    await registerUser({ ...credentials, displayName: 'Session cutoff' });
+    const first = await loginUser(credentials);
+    const second = await loginUser(credentials);
+    const me = (token: string) => request(app).get('/api/v1/auth/me').set('Authorization', 'Bearer ' + token);
+    const rotated = await rotateRefreshToken(first.rawRefreshToken);
+    await me(rotated.accessToken).expect(200);
+    if (action === 'reuse') {
+      await expect(rotateRefreshToken(first.rawRefreshToken)).rejects.toThrow('reuse');
+    } else {
+      await request(app).post('/api/v1/auth/' + action)
+        .set('Cookie', ['refreshToken=' + rotated.rawRefreshToken]).expect(200);
+    }
+    await me(second.accessToken).expect(action === 'logout-all' ? 401 : 200);
+    await me(first.accessToken).expect(401);
+    await me(rotated.accessToken).expect(401);
   });
 
   it('POST /api/v1/auth/logout succeeds and invalidates refresh token', async () => {

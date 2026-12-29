@@ -10,6 +10,7 @@ export interface WorkspacesTable {
 }
 
 export interface UsersTable {
+  disabled: Generated<boolean>;
   id: Generated<string>;
   email: string;
   display_name: string;
@@ -159,6 +160,7 @@ export interface Database {
   workspaces: WorkspacesTable;
   users: UsersTable;
   refresh_tokens: RefreshTokensTable;
+  auth_sessions: Pick<RefreshTokensTable, 'family_id' | 'user_id' | 'expires_at' | 'revoked_at'>;
   workspace_members: WorkspaceMembersTable;
   workspace_invitations: WorkspaceInvitationsTable;
   documents: DocumentsTable;

@@ -65,22 +65,22 @@ describe('Invitation Service Unit Tests (Pure Logic & Cryptography)', () => {
 
   describe('Creation Validation & Escapes', () => {
     it('rejects owner role with InvalidInvitationRoleError', async () => {
-      const mockScopedDb: any = { execute: () => Promise.resolve() };
+      const mockScopedDb = { execute: () => Promise.resolve() };
 
       await expect(
-        createInvitation(mockScopedDb, {
+        createInvitation(mockScopedDb as unknown as databaseModule.ScopedDb, {
           workspaceId: '00000000-0000-0000-0000-000000000001',
           inviterId: '00000000-0000-0000-0000-000000000002',
-          role: 'owner' as any,
+          role: 'owner' as Parameters<typeof createInvitation>[1]['role'],
         }),
       ).rejects.toThrow(InvalidInvitationRoleError);
     });
 
     it('rejects invalid email format with InvalidInvitationEmailError', async () => {
-      const mockScopedDb: any = { execute: () => Promise.resolve() };
+      const mockScopedDb = { execute: () => Promise.resolve() };
 
       await expect(
-        createInvitation(mockScopedDb, {
+        createInvitation(mockScopedDb as unknown as databaseModule.ScopedDb, {
           workspaceId: '00000000-0000-0000-0000-000000000001',
           inviterId: '00000000-0000-0000-0000-000000000002',
           role: 'editor',
@@ -99,7 +99,7 @@ describe('Invitation Service Unit Tests (Pure Logic & Cryptography)', () => {
 
     it('rejects acceptance without authenticated user context', async () => {
       await expect(
-        acceptInvitation('some-token', null as any),
+        acceptInvitation('some-token', null as unknown as Parameters<typeof acceptInvitation>[1]),
       ).rejects.toThrow(UnauthorizedInvitationError);
 
       await expect(
@@ -158,8 +158,8 @@ describe('Invitation Service Unit Tests (Pure Logic & Cryptography)', () => {
         email_failure_reason: null,
       };
 
-      vi.spyOn(databaseModule, 'withSystemContext').mockImplementation(async (callback: any) => {
-        const mockSysDb: any = {
+      vi.spyOn(databaseModule, 'withSystemContext').mockImplementation(async (callback) => {
+        const mockSysDb = {
           selectFrom: () => ({
             where: () => ({
               select: () => ({
@@ -173,12 +173,12 @@ describe('Invitation Service Unit Tests (Pure Logic & Cryptography)', () => {
             }),
           }),
         };
-        return callback(mockSysDb);
+        return callback(mockSysDb as unknown as Parameters<typeof callback>[0]);
       });
 
-      const mockScopedDb: any = {
-        execute: async (callback: any) => {
-          const mockDb: any = {
+      const mockScopedDb = {
+        execute: async (callback: (db: unknown) => Promise<unknown>) => {
+          const mockDb = {
             selectFrom: () => ({
               where: () => ({
                 where: () => ({
@@ -221,9 +221,9 @@ describe('Invitation Service Unit Tests (Pure Logic & Cryptography)', () => {
           return 'job-id-test-123';
         }),
       };
-      const bossSpy = vi.spyOn(jobsModule, 'getPgBoss').mockReturnValue(mockBoss as any);
+      vi.spyOn(jobsModule, 'getPgBoss').mockReturnValue(mockBoss as unknown as jobsModule.PgBoss);
 
-      const result = await createInvitation(mockScopedDb, {
+      const result = await createInvitation(mockScopedDb as unknown as databaseModule.ScopedDb, {
         workspaceId: 'ws-uuid-5678',
         inviterId: 'user-uuid-admin',
         role: 'editor',
@@ -236,10 +236,7 @@ describe('Invitation Service Unit Tests (Pure Logic & Cryptography)', () => {
       expect(result.invitation.email_delivery_status).toBe('queued');
     });
 
-    it('recovers and marks invitation delivery as failed if pg-boss enqueueing fails post-commit', async () => {
-      let recoveryDbUpdated = false;
-      let updatedStatus = '';
-      let updatedReason = '';
+    it('retains the committed queue entry for reconciliation if pg-boss enqueueing fails post-commit', async () => {
 
       const mockRow = {
         id: 'inv-uuid-fail-queue',
@@ -258,9 +255,9 @@ describe('Invitation Service Unit Tests (Pure Logic & Cryptography)', () => {
         email_failure_reason: null,
       };
 
-      const mockScopedDb: any = {
-        execute: async (callback: any) => {
-          const mockDb: any = {
+      const mockScopedDb = {
+        execute: async (callback: (db: unknown) => Promise<unknown>) => {
+          const mockDb = {
             selectFrom: () => ({
               where: () => ({
                 where: () => ({
@@ -298,51 +295,22 @@ describe('Invitation Service Unit Tests (Pure Logic & Cryptography)', () => {
       const mockBoss = {
         send: vi.fn().mockRejectedValueOnce(new Error('PgBoss connection pool exhausted')),
       };
-      vi.spyOn(jobsModule, 'getPgBoss').mockReturnValue(mockBoss as any);
+      vi.spyOn(jobsModule, 'getPgBoss').mockReturnValue(mockBoss as unknown as jobsModule.PgBoss);
 
-      // Mock system DB: handles both the pre-check (selectFrom) and the post-failure recovery (updateTable)
-      vi.spyOn(databaseModule, 'withSystemContext').mockImplementation(async (callback: any) => {
-        const mockSysDb: any = {
-          selectFrom: () => ({
-            where: () => ({
-              select: () => ({
-                executeTakeFirst: async () => null, // no existing user with email
-              }),
-            }),
-          }),
-          insertInto: () => ({
-            values: () => ({
-              execute: async () => [],
-            }),
-          }),
-          updateTable: () => ({
-            set: (vals: any) => ({
-              where: () => ({
-                execute: async () => {
-                  recoveryDbUpdated = true;
-                  updatedStatus = vals.email_delivery_status;
-                  updatedReason = vals.email_failure_reason;
-                  return [];
-                },
-              }),
-            }),
-          }),
-        };
-        return callback(mockSysDb);
-      });
+      vi.spyOn(databaseModule, 'withSystemContext').mockImplementation(async (callback) =>
+        callback({ selectFrom: () => ({ where: () => ({
+          select: () => ({ executeTakeFirst: async () => null }),
+        }) }) } as unknown as Parameters<typeof callback>[0]));
 
       await expect(
-        createInvitation(mockScopedDb, {
+        createInvitation(mockScopedDb as unknown as databaseModule.ScopedDb, {
           workspaceId: 'ws-uuid-5678',
           inviterId: 'user-uuid-admin',
           role: 'editor',
           email: 'newuser@example.com',
         }),
-      ).rejects.toThrow(/Failed to enqueue invitation delivery job/);
-
-      expect(recoveryDbUpdated).toBe(true);
-      expect(updatedStatus).toBe('failed');
-      expect(updatedReason).toBe('QUEUE_ENQUEUE_FAILED');
+      ).resolves.toMatchObject({ invitation: { email_delivery_status: 'queued' } });
+      expect(mockBoss.send).toHaveBeenCalledTimes(1);
     });
   });
 });

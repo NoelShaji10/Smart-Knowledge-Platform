@@ -17,7 +17,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 const mockPush = vi.fn();
 const mockReplace = vi.fn();
-let mockPathname = '/workspaces/ws-123/members';
+const mockPathname = '/workspaces/ws-123/members';
 
 vi.mock('next/navigation', () => ({
   useRouter: () => ({
@@ -38,7 +38,7 @@ vi.mock('@/components/ui', async () => {
   };
 });
 
-const el = React.createElement as any;
+const el = React.createElement as (component: React.ElementType, props?: object | null, ...children: React.ReactNode[]) => React.ReactElement;
 
 function setInputValue(input: HTMLInputElement, value: string) {
   const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
@@ -593,8 +593,8 @@ describe('Task 3 Remediation: Manage Members & Workspace Invitations UI Tests', 
   // ---------------------------------------------------------------------------
   describe('5. Stale Workspace Request Races & AbortSignal Protection', () => {
     it('switching from Workspace A to Workspace B prevents delayed Workspace A from overwriting B', async () => {
-      let resolveA: (val: any) => void;
-      const promiseA = new Promise((resolve) => {
+      let resolveA: (val: { members: WorkspaceMemberListItem[] }) => void;
+      const promiseA = new Promise<{ members: WorkspaceMemberListItem[] }>((resolve) => {
         resolveA = resolve;
       });
 
@@ -611,7 +611,7 @@ describe('Task 3 Remediation: Manage Members & Workspace Invitations UI Tests', 
 
       vi.spyOn(api, 'getWorkspaceMembers').mockImplementation((wsId) => {
         if (wsId === 'ws-A') {
-          return promiseA as any;
+          return promiseA;
         }
         return Promise.resolve({ members: membersB });
       });
@@ -715,7 +715,7 @@ describe('Task 3 Remediation: Manage Members & Workspace Invitations UI Tests', 
   // 8. Phase 5 Task 4: Email Delivery Status UI & Retry Tests
   // ---------------------------------------------------------------------------
   describe('8. Phase 5 Task 4: Email Delivery Status UI & Retry Tests', () => {
-    it('1. accepted_by_provider displays Email Sent badge and formatted timestamp', async () => {
+    it('1. accepted_by_provider displays Accepted by provider badge and formatted timestamp', async () => {
       const deliveryInv: WorkspaceInvitation = {
         id: 'inv-sent-1',
         workspace_id: 'ws-123',
@@ -736,8 +736,8 @@ describe('Task 3 Remediation: Manage Members & Workspace Invitations UI Tests', 
       await renderWithContext('owner');
 
       const text = container.textContent || '';
-      expect(text).toContain('Email Sent');
-      expect(text).toContain('Email sent');
+      expect(text).toContain('Accepted by provider');
+      expect(text).toContain('Provider accepted');
       expect(text).toContain('delivered@example.com');
     });
 
@@ -932,7 +932,7 @@ describe('Task 3 Remediation: Manage Members & Workspace Invitations UI Tests', 
       });
 
       expect(api.resendWorkspaceInvitation).toHaveBeenCalledWith('ws-123', 'inv-retry-1');
-      expect(mockShowToast).toHaveBeenCalledWith('Email delivery retried', 'success');
+      expect(mockShowToast).toHaveBeenCalledWith('Email retry queued', 'success');
     });
 
     it('8. repeated clicks cannot submit duplicate retry requests while pending', async () => {
@@ -952,11 +952,11 @@ describe('Task 3 Remediation: Manage Members & Workspace Invitations UI Tests', 
         invitations: [failedInv],
       });
 
-      let resolveResend: any;
+      let resolveResend!: (value: { invitation: WorkspaceInvitation; rawToken: string }) => void;
       const delayedResendPromise = new Promise<{ invitation: WorkspaceInvitation; rawToken: string }>((resolve) => {
         resolveResend = resolve;
       });
-      vi.spyOn(api, 'resendWorkspaceInvitation').mockReturnValueOnce(delayedResendPromise as any);
+      vi.spyOn(api, 'resendWorkspaceInvitation').mockReturnValueOnce(delayedResendPromise);
 
       await renderWithContext('owner');
 
@@ -1164,7 +1164,7 @@ describe('Task 3 Remediation: Manage Members & Workspace Invitations UI Tests', 
         vi.advanceTimersByTime(4000);
       });
       expect(listSpy).toHaveBeenCalledTimes(2);
-      expect(container.textContent).toContain('Email Sent');
+      expect(container.textContent).toContain('Accepted by provider');
 
       // Advance by another 10000ms: polling should not fire again because delivery is terminal
       await act(async () => {
@@ -1264,7 +1264,7 @@ describe('Task 3 Remediation: Manage Members & Workspace Invitations UI Tests', 
         email_delivery_status: 'queued',
       };
 
-      let resolveWsAPoll: any;
+      let resolveWsAPoll!: (value: { invitations: WorkspaceInvitation[] }) => void;
       const delayedWsAPollPromise = new Promise<{ invitations: WorkspaceInvitation[] }>((resolve) => {
         resolveWsAPoll = resolve;
       });
@@ -1309,7 +1309,7 @@ describe('Task 3 Remediation: Manage Members & Workspace Invitations UI Tests', 
         email_delivery_status: 'queued',
       };
 
-      let resolveSlowPoll: any;
+      let resolveSlowPoll!: (value: { invitations: WorkspaceInvitation[] }) => void;
       const slowPollPromise = new Promise<{ invitations: WorkspaceInvitation[] }>((resolve) => {
         resolveSlowPoll = resolve;
       });
@@ -1377,7 +1377,7 @@ describe('Task 3 Remediation: Manage Members & Workspace Invitations UI Tests', 
         email_delivery_status: 'queued',
       };
 
-      let resolvePendingPoll: any;
+      let resolvePendingPoll!: (value: { invitations: WorkspaceInvitation[] }) => void;
       const delayedPollPromise = new Promise<{ invitations: WorkspaceInvitation[] }>((resolve) => {
         resolvePendingPoll = resolve;
       });

@@ -11,7 +11,7 @@ import { api, Document, Workspace, WorkspaceMemberListItem } from '../lib/api';
 // @ts-expect-error global IS_REACT_ACT_ENVIRONMENT
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-const el = React.createElement as any;
+const el = React.createElement as (component: React.ElementType, props?: object | null, ...children: React.ReactNode[]) => React.ReactElement;
 
 const mockPush = vi.fn();
 const mockReplace = vi.fn();
@@ -99,7 +99,7 @@ describe('Phase 3: Workspace Dashboard Redesign Tests', () => {
     documents = [] as Document[],
     members = [{ id: 'usr-1', email: 'noel@example.com', display_name: 'Noel Anto', avatar_url: null, role: 'owner' as const, created_at: new Date().toISOString() }] as WorkspaceMemberListItem[],
   } = {}) => {
-    const wsContext: any = {
+    const wsContext = {
       workspaces: [workspace],
       activeWorkspace: workspace,
       userRole,
@@ -107,7 +107,7 @@ describe('Phase 3: Workspace Dashboard Redesign Tests', () => {
       error: null,
       refreshWorkspaces: vi.fn().mockResolvedValue([]),
       loadWorkspace: vi.fn().mockResolvedValue(null),
-      createWorkspace: vi.fn().mockResolvedValue({} as any),
+      createWorkspace: vi.fn().mockResolvedValue({}),
     };
 
     const navContext: DocumentNavigationContextType = {

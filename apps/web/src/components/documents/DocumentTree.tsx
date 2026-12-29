@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import Link from 'next/link';
-import { usePathname, useRouter } from 'next/navigation';
+import { usePathname } from 'next/navigation';
 import { useWorkspace } from '@/contexts/WorkspaceContext';
 import {
   computeAncestors,
@@ -239,7 +239,7 @@ export interface DocumentTreeProps {
 
 export function DocumentTree({ onNavigate }: DocumentTreeProps = {}) {
   const pathname = usePathname();
-  const router = useRouter();
+
   const { activeWorkspace, userRole } = useWorkspace();
   const { showToast } = useToast();
   const nav = useDocumentNavigationOptional();
@@ -280,7 +280,6 @@ export function DocumentTree({ onNavigate }: DocumentTreeProps = {}) {
 
   const canManage = userRole === 'owner' || userRole === 'admin' || userRole === 'editor';
   const canArchive = userRole === 'owner' || userRole === 'admin';
-  const isViewer = userRole === 'viewer' || !canManage;
 
   // Extract selected document ID from route /workspaces/[workspaceId]/documents/[documentId]
   const match = pathname?.match(/\/documents\/([a-zA-Z0-9-]+)/);

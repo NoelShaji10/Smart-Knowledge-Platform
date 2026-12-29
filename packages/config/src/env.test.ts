@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { describe, it, expect } from 'vitest';
-import { parseEnv } from './env';
+import { parseEnv, runtimeEnvironment } from './env';
 
 describe('env configuration schema', () => {
   const baseValid = {
@@ -17,6 +17,11 @@ describe('env configuration schema', () => {
     JWT_SECRET: randomBytes(32).toString('hex'),
     INTERNAL_SERVICE_KEY: randomBytes(32).toString('base64'),
   };
+
+  it('parses explicit SMTP false and rejects unknown TLS settings', () => {
+    expect(parseEnv({ ...baseValid, SMTP_SECURE: 'false' }).SMTP_SECURE).toBe(false);
+    expect(() => parseEnv({ ...baseValid, SMTP_SECURE: 'invalid' })).toThrow();
+  });
 
   it('parses valid environment configuration with defaults', () => {
     const parsed = parseEnv(baseValid);
@@ -269,6 +274,24 @@ describe('env configuration schema', () => {
 });
 
 describe('production service boundary', () => {
+  it('limits production credentials by process and rejects missing core stores', () => {
+    const core = {
+      NODE_ENV: 'production', DATABASE_URL: 'postgres://knowledge_app:example@db/knowledge',
+      WEB_APP_URL: 'https://alpha.invalid', REDIS_URL: 'redis://redis',
+      MINIO_ENDPOINT: 'http://storage:9000', MINIO_ACCESS_KEY: 'limited', MINIO_SECRET_KEY: 'fixture',
+      INTERNAL_SERVICE_KEY: randomBytes(32).toString('hex'),
+    };
+    expect(() => runtimeEnvironment('collab-server', core)).not.toThrow();
+    expect(() => runtimeEnvironment('api-server', core)).toThrow();
+    expect(() => runtimeEnvironment('collab-server', { ...core, DATABASE_URL: undefined })).toThrow();
+    expect(() => runtimeEnvironment('collab-server', { ...core, COLLAB_PEERS: '{}' })).toThrow();
+    expect(() => runtimeEnvironment('collab-server', { ...core, MIGRATION_DATABASE_URL: core.DATABASE_URL })).toThrow();
+    expect(() => runtimeEnvironment('workers', {
+      NODE_ENV: 'production', DATABASE_URL: core.DATABASE_URL, WEB_APP_URL: core.WEB_APP_URL,
+      EMAIL_ENCRYPTION_KEY: randomBytes(32).toString('hex'), SMTP_HOST: 'smtp.invalid',
+      SMTP_USER: 'fixture', SMTP_PASS: 'fixture',
+    })).not.toThrow();
+  });
   const prod = {
     NODE_ENV: 'production', SMTP_USER: 'user', SMTP_PASS: 'pass', SMTP_HOST: 'smtp.local',
     EMAIL_ENCRYPTION_KEY: randomBytes(32).toString('hex'),

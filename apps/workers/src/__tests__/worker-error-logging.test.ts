@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { logger, sanitizeLogData, safeStringify } from '@knowledge/config';
+import { logger, sanitizeLogData } from '@knowledge/config';
 import { processWorkerJob } from '../main';
 
 describe('Tasks 7 & 8: Background Job Failure and Structured Logging', () => {
@@ -54,7 +54,7 @@ describe('Tasks 7 & 8: Background Job Failure and Structured Logging', () => {
       },
     };
 
-    const sanitized: any = sanitizeLogData(sensitiveData);
+    const sanitized = sanitizeLogData(sensitiveData) as typeof sensitiveData;
 
     expect(sanitized.password).toBe('[REDACTED]');
     expect(sanitized.accessToken).toBe('[REDACTED]');
@@ -75,7 +75,7 @@ describe('Tasks 7 & 8: Background Job Failure and Structured Logging', () => {
       },
     };
 
-    const sanitized: any = sanitizeLogData(docData);
+    const sanitized = sanitizeLogData(docData) as typeof docData;
 
     expect(sanitized.documentId).toBe('doc-123');
     expect(sanitized.title).toBe('Quarterly Financials');
@@ -87,7 +87,7 @@ describe('Tasks 7 & 8: Background Job Failure and Structured Logging', () => {
   });
 
   it('sanitizeLogData safely handles circular object references without crashing or infinite recursion', () => {
-    const circularObj: any = {
+    const circularObj: { name: string; child: { name: string; parent?: unknown }; self?: unknown } = {
       name: 'root',
       child: {
         name: 'child-node',
@@ -96,7 +96,7 @@ describe('Tasks 7 & 8: Background Job Failure and Structured Logging', () => {
     circularObj.child.parent = circularObj;
     circularObj.self = circularObj;
 
-    const sanitized: any = sanitizeLogData(circularObj);
+    const sanitized = sanitizeLogData(circularObj) as typeof circularObj;
 
     expect(sanitized.name).toBe('root');
     expect(sanitized.child.name).toBe('child-node');
@@ -108,7 +108,7 @@ describe('Tasks 7 & 8: Background Job Failure and Structured Logging', () => {
   it('logger.error and safeStringify handle circular structures without throwing', () => {
     const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
-    const circularMeta: any = { requestId: 'req-1' };
+    const circularMeta: Record<string, unknown> = { requestId: 'req-1' };
     circularMeta.circularRef = circularMeta;
 
     expect(() => {
@@ -211,3 +211,12 @@ describe('Tasks 7 & 8: Background Job Failure and Structured Logging', () => {
   });
 });
 
+it('does not emit provider payloads or raw ticket URLs from worker failures', async () => {
+  const spy = vi.spyOn(console,'error').mockImplementation(()=>{});
+  try {
+    await expect(processWorkerJob('index.document',{data:{}},async()=>{
+      throw new Error('CANARY private text /ws/doc/a?ticket=CANARY');
+    })).rejects.toThrow('CANARY');
+    expect(JSON.stringify(spy.mock.calls)).not.toMatch(/CANARY|ticket=/);
+  } finally { spy.mockRestore(); }
+});

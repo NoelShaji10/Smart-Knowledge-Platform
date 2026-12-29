@@ -40,7 +40,7 @@ export function DocumentHeader({
   const [actionLoading, setActionLoading] = useState(false);
 
   const handleCreateVersion = async () => {
-    if (actionLoading) return;
+    if (actionLoading || saveState !== 'saved') return;
     setActionLoading(true);
     try {
       const res = await api.createVersion(workspaceId, document.id);
@@ -54,10 +54,12 @@ export function DocumentHeader({
     } catch (err) {
       if (err instanceof ApiError && err.status === 403) {
         showToast('Access denied: You do not have permission to create version checkpoints', 'error');
-      } else if (err instanceof ApiError && err.message) {
-        showToast(err.message, 'error');
+      } else if (err instanceof ApiError && err.status === 429) {
+        showToast('Too many requests. Wait before trying again.', 'error');
+      } else if (err instanceof ApiError && err.status === 409) {
+        showToast('Document changed. Check history before creating a checkpoint.', 'error');
       } else {
-        showToast('Failed to create version checkpoint', 'error');
+        showToast('Checkpoint unconfirmed. Check history or retry in this tab.', 'error');
       }
     } finally {
       setActionLoading(false);
@@ -195,9 +197,9 @@ export function DocumentHeader({
               variant="secondary"
               size="sm"
               onClick={handleCreateVersion}
-              disabled={actionLoading}
+              disabled={actionLoading || saveState !== 'saved'}
               loading={actionLoading ? true : undefined}
-              title="Save a human-visible checkpoint of current document"
+              title={saveState === 'saved' ? 'Create a numbered checkpoint. Ctrl+S saves edits without adding a version.' : 'Wait for title and content saves before adding a version.'}
               aria-label="Save Version"
               className={styles.headerBtn}
             >

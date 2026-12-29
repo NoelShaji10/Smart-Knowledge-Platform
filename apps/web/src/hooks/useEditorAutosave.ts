@@ -67,7 +67,7 @@ export function useEditorAutosave({
           // Newer edits occurred while in-flight; preserve dirty state
           updateSaveState('editing');
         }
-      } catch (err) {
+      } catch {
         if (editRevRef.current === saveRev) {
           updateSaveState('error');
         }

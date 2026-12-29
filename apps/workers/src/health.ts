@@ -1,14 +1,13 @@
+import { ready } from '@knowledge/config';
 import { checkJobsHealth } from '@knowledge/jobs';
 import { checkDatabaseHealth } from '@knowledge/database';
 
-export async function checkWorkersHealth() {
-  const [jobs, db] = await Promise.all([
-    checkJobsHealth(),
-    checkDatabaseHealth(),
-  ]);
+let initialized = false;
 
-  return {
-    healthy: jobs.healthy && db.healthy,
-    components: { jobs, db },
-  };
+export function setWorkersInitialized(value: boolean) {
+  initialized = value;
+}
+
+export async function checkWorkersHealth() {
+  return { healthy: initialized && await ready(checkJobsHealth, checkDatabaseHealth) && initialized };
 }

@@ -83,7 +83,7 @@ export function getDefaultEditorExtensions({
     if (provider && provider.awareness) {
       extensions.push(
         CollaborationCursor.configure({
-          provider: provider as any,
+          provider: provider,
           user: user || {
             name: 'Collaborator',
             color: '#3B82F6',

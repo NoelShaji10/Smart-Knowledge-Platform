@@ -1,7 +1,7 @@
 import * as authority from './version-authority';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as Y from 'yjs';
-import * as encoding from 'lib0/encoding';
+
 import * as decoding from 'lib0/decoding';
 import * as syncProtocol from 'y-protocols/sync';
 import WebSocket from 'ws';
@@ -19,8 +19,7 @@ import {
   ClientConnection,
   MESSAGE_YJS_SYNC,
   MESSAGE_PERSISTENCE,
-  PERSISTENCE_STATUS_PERSISTED,
-  PERSISTENCE_STATUS_PERSISTING,
+
 } from './room-manager';
 import * as storage from '@knowledge/storage';
 import * as snapshotService from './snapshot-service';
@@ -34,7 +33,7 @@ class MockWebSocket extends EventEmitter {
   readyState: number = WebSocket.OPEN;
   sentData: Uint8Array[] = [];
 
-  send(data: Uint8Array | string, _options?: { binary?: boolean }) {
+  send(data: Uint8Array | string) {
     if (this.readyState !== WebSocket.OPEN) {
       throw new Error('Socket is not open');
     }
@@ -121,11 +120,11 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
     });
 
     // Mock database interactions
-    vi.spyOn(database, 'withSystemContext').mockImplementation(async (fn: any) => {
+    vi.spyOn(database, 'withSystemContext').mockImplementation(async (fn) => {
       const mockSystemDb = {
         selectFrom: (table: string) => ({
-          where: (_col: string, _op: string, val: any) => ({
-            where: (_col2: string, _op2: string, val2: any) => ({
+          where: (_col: string, _op: string, val: string) => ({
+            where: (_col2: string, _op2: string, val2: number) => ({
               selectAll: () => ({
                 executeTakeFirst: async () => {
                   if (table === 'document_versions') {
@@ -144,7 +143,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
                   return null;
                 },
               }),
-              select: (_sel: any) => {
+              select: () => {
                 const selectResult = async () => {
                   if (table === 'workspace_members') {
                     return memberRole ? { role: memberRole } : null;
@@ -154,7 +153,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
                   }
                   return null;
                 };
-                const selBuilder: any = {
+                const selBuilder = {
                   forUpdate: () => selBuilder,
                   executeTakeFirst: selectResult,
                   executeTakeFirstOrThrow: async () => {
@@ -169,7 +168,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
             selectAll: () => ({
               executeTakeFirst: async () => null,
             }),
-            select: (_sel: any) => {
+            select: () => {
               const selectResult = async () => {
                 if (table === 'users') {
                   return userExists ? { id: val } : null;
@@ -185,7 +184,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
                 }
                 return null;
               };
-              const selBuilder: any = {
+              const selBuilder = {
                 forUpdate: () => selBuilder,
                 executeTakeFirst: selectResult,
                 executeTakeFirstOrThrow: async () => {
@@ -199,7 +198,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
           }),
         }),
         insertInto: () => ({
-          values: (vals: any) => ({
+          values: (vals: Record<string, unknown>) => ({
             returningAll: () => ({
               executeTakeFirstOrThrow: async () => ({
                 id: 'new-ver-uuid',
@@ -211,7 +210,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
           }),
         }),
         updateTable: () => ({
-          set: (sets: any) => {
+          set: (sets: Record<string, unknown>) => {
             const res = {
               id: docId,
               workspace_id: workspaceId,
@@ -219,7 +218,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
               fencing_token: 0,
               ...sets,
             };
-            const updateBuilder: any = {
+            const updateBuilder = {
               where: () => updateBuilder,
               returningAll: () => ({
                 executeTakeFirstOrThrow: async () => res,
@@ -237,7 +236,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
           },
         }),
       };
-      return await fn(mockSystemDb);
+      return await fn(mockSystemDb as unknown as Parameters<typeof fn>[0]);
     });
   });
 
@@ -287,8 +286,8 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
     storageVersions.set(`${docId}:1`, v1Bytes);
 
     // 2. Setup connected clients A and B
-    const mockWsA = new MockWebSocket() as unknown as WebSocket;
-    const mockWsB = new MockWebSocket() as unknown as WebSocket;
+    const mockWsA = new MockWebSocket() as unknown as WebSocket & MockWebSocket;
+    const mockWsB = new MockWebSocket() as unknown as WebSocket & MockWebSocket;
 
     const connA: ClientConnection = {
       id: 'conn-a',
@@ -320,8 +319,8 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
     Y.applyUpdate(clientDocB, Y.encodeStateAsUpdate(room.doc));
 
     // Clear sent data from mock sockets
-    (mockWsA as any).sentData = [];
-    (mockWsB as any).sentData = [];
+    (mockWsA).sentData = [];
+    (mockWsB).sentData = [];
 
     // 3. Document is mutated to Version 2
     room.doc.transact(() => {
@@ -334,7 +333,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
     expect(room.doc.getXmlFragment('default').toString()).toBe('<p>Version 2 Mutated Content - New edits</p>');
 
     // Apply updates that were broadcast to clients
-    for (const msg of (mockWsA as any).sentData) {
+    for (const msg of (mockWsA).sentData) {
       const decoder = decoding.createDecoder(msg);
       const msgType = decoding.readVarUint(decoder);
       if (msgType === MESSAGE_YJS_SYNC) {
@@ -344,7 +343,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
         }
       }
     }
-    for (const msg of (mockWsB as any).sentData) {
+    for (const msg of (mockWsB).sentData) {
       const decoder = decoding.createDecoder(msg);
       const msgType = decoding.readVarUint(decoder);
       if (msgType === MESSAGE_YJS_SYNC) {
@@ -359,26 +358,26 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
     expect(clientDocB.getXmlFragment('default').toString()).toBe('<p>Version 2 Mutated Content - New edits</p>');
 
     // Clear socket buffers before restore
-    (mockWsA as any).sentData = [];
-    (mockWsB as any).sentData = [];
+    (mockWsA).sentData = [];
+    (mockWsB).sentData = [];
 
     // 4. RESTORE Version 1 on the active room!
     const restoreResult = await restoreActiveRoom(docId, 1, userId);
 
     expect(restoreResult).toBeDefined();
-    expect(restoreResult?.newVersion.version_number).toBe(3);
-    expect(restoreResult?.newVersion.trigger).toBe('restore');
+    expect(restoreResult?.newVersion?.version_number).toBe(3);
+    expect(restoreResult?.newVersion?.trigger).toBe('restore');
 
     // 5. Verify room.doc contains restored Version 1 content
     expect(room.doc.getXmlFragment('default').toString()).toBe('<p>Version 1 Canonical State</p>');
 
     // 6. Verify Client A and Client B received Yjs update and CONVERGED to Version 1 content!
-    const syncMsgsA = (mockWsA as any).sentData.filter((data: Uint8Array) => {
+    const syncMsgsA = (mockWsA).sentData.filter((data: Uint8Array) => {
       const decoder = decoding.createDecoder(data);
       return decoding.readVarUint(decoder) === MESSAGE_YJS_SYNC;
     });
 
-    const syncMsgsB = (mockWsB as any).sentData.filter((data: Uint8Array) => {
+    const syncMsgsB = (mockWsB).sentData.filter((data: Uint8Array) => {
       const decoder = decoding.createDecoder(data);
       return decoding.readVarUint(decoder) === MESSAGE_YJS_SYNC;
     });
@@ -409,7 +408,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
     expect(clientDocB.getXmlFragment('default').toString()).toBe('<p>Version 1 Canonical State</p>');
 
     // 7. Verify persistence packets were broadcast
-    const persistMsgsA = (mockWsA as any).sentData.filter((data: Uint8Array) => {
+    const persistMsgsA = (mockWsA).sentData.filter((data: Uint8Array) => {
       const decoder = decoding.createDecoder(data);
       return decoding.readVarUint(decoder) === MESSAGE_PERSISTENCE;
     });
@@ -422,7 +421,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
 
   it('hydrates next client from the restored state after room is closed', async () => {
     // 1. Create room and set Version 1
-    let room = await getOrCreateRoom(docId);
+    const room = await getOrCreateRoom(docId);
     const frag = room.doc.getXmlFragment('default');
     const p1 = new Y.XmlElement('p');
     p1.insert(0, [new Y.XmlText('Historical Version 1')]);
@@ -496,7 +495,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
     const result = await restoreActiveRoom(docId, 1, userId);
     expect(result).toBeDefined();
     expect(result?.document).toBeDefined();
-    expect(result?.newVersion.trigger).toBe('restore');
+    expect(result?.newVersion?.trigger).toBe('restore');
     expect(storageSnapshots.has(docId)).toBe(true);
   });
 
@@ -610,7 +609,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
       storageVersions.set(`${docId}:1`, Y.encodeStateAsUpdate(restoredDoc));
 
       // 3. Mock saveRecoverySnapshot to introduce an artificial delay simulating slow MinIO write
-      const originalSave = storage.saveRecoverySnapshot;
+
       vi.spyOn(storage, 'saveRecoverySnapshot').mockImplementation(async (dId, data) => {
         await new Promise((r) => setTimeout(r, 60));
         storageSnapshots.set(dId, new Uint8Array(data));
@@ -645,11 +644,11 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
 
       let currentMax = 2;
       const currentPointer: Record<string, unknown> = {};
-      vi.spyOn(database, 'withSystemContext').mockImplementation(async (fn: any) => {
+      vi.spyOn(database, 'withSystemContext').mockImplementation(async (fn) => {
         const mockSystemDb = {
           selectFrom: (table: string) => ({
-            where: (_col: string, _op: string, val: any) => ({
-              where: (_col2: string, _op2: string, val2: any) => ({
+            where: (_col: string, _op: string, val: string) => ({
+              where: (_col2: string, _op2: string, val2: number) => ({
                 selectAll: () => ({
                   executeTakeFirst: async () => {
                     if (table === 'document_versions') {
@@ -668,8 +667,8 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
                     return null;
                   },
                 }),
-                select: (_sel: any) => {
-                  const selBuilder: any = {
+                select: () => {
+                  const selBuilder = {
                     forUpdate: () => selBuilder,
                     executeTakeFirst: async () => ({ role: 'editor' }),
                     executeTakeFirstOrThrow: async () => ({ role: 'editor' }),
@@ -680,7 +679,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
               selectAll: () => ({
                 executeTakeFirst: async () => null,
               }),
-              select: (_sel: any) => {
+              select: () => {
                 const selectResult = async () => {
                   if (table === 'users') return { id: val };
                   if (table === 'documents') return { workspace_id: workspaceId, fencing_token: 0, is_archived: 0, ...currentPointer };
@@ -689,7 +688,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
                   }
                   return null;
                 };
-                const selBuilder: any = {
+                const selBuilder = {
                   forUpdate: () => selBuilder,
                   executeTakeFirst: selectResult,
                   executeTakeFirstOrThrow: async () => {
@@ -703,7 +702,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
             }),
           }),
           insertInto: () => ({
-            values: (vals: any) => {
+            values: (vals: Record<string, unknown>) => {
               currentMax = Math.max(currentMax, Number(vals.version_number || currentMax + 1));
               return {
                 returningAll: () => ({
@@ -718,7 +717,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
             },
           }),
           updateTable: () => ({
-            set: (sets: any) => {
+            set: (sets: Record<string, unknown>) => {
               const res = {
                 id: docId,
                 workspace_id: workspaceId,
@@ -726,7 +725,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
                 fencing_token: 0,
                 ...sets,
               };
-              const updateBuilder: any = {
+              const updateBuilder = {
                 where: () => updateBuilder,
                 returningAll: () => ({
                   executeTakeFirstOrThrow: async () => res,
@@ -739,7 +738,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
             },
           }),
         };
-        return await fn(mockSystemDb);
+        return await fn(mockSystemDb as unknown as Parameters<typeof fn>[0]);
       });
 
       const p1 = request(server)
@@ -764,7 +763,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
       const redis = redisModule.getRedisClient();
 
       // Hook into saveRecoverySnapshot to delete lock mid-flight
-      vi.spyOn(storage, 'saveRecoverySnapshot').mockImplementation(async (dId, data) => {
+      vi.spyOn(storage, 'saveRecoverySnapshot').mockImplementation(async (dId) => {
         // Delete the document lock in Redis while the restore is in-flight
         await redis.del(`lock:document:${dId}`);
         return `snapshots/${dId}/latest.yjs`;
@@ -792,8 +791,8 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
       });
 
       // Spy on withSystemContext to check if document_versions insert was attempted after lock loss
-      const originalWithSystem = database.withSystemContext;
-      vi.spyOn(database, 'withSystemContext').mockImplementation(async (fn: any) => {
+
+      vi.spyOn(database, 'withSystemContext').mockImplementation(async (fn) => {
         const mockSystemDb = {
           selectFrom: (table: string) => ({
             where: () => ({
@@ -822,7 +821,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
               }),
               selectAll: () => ({ executeTakeFirst: async () => null }),
               select: () => {
-                const selBuilder: any = {
+                const selBuilder = {
                   forUpdate: () => selBuilder,
                   executeTakeFirst: async () => {
                     if (table === 'users') return { id: userId };
@@ -846,7 +845,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
             throw new Error('Should not reach database insert after lock loss!');
           },
           updateTable: () => {
-            const updBuilder: any = {
+            const updBuilder = {
               where: () => updBuilder,
               returningAll: () => ({
                 executeTakeFirstOrThrow: async () => ({}),
@@ -859,7 +858,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
             };
           },
         };
-        return await fn(mockSystemDb);
+        return await fn(mockSystemDb as unknown as Parameters<typeof fn>[0]);
       });
 
       const res = await request(server)
@@ -881,7 +880,7 @@ describe('Phase 5 T4: Production-Grade Version History & Restore', () => {
 
       // First restore: loses lock during saveRecoverySnapshot, then takes 80ms to settle
       let callCount = 0;
-      vi.spyOn(storage, 'saveRecoverySnapshot').mockImplementation(async (dId, data) => {
+      vi.spyOn(storage, 'saveRecoverySnapshot').mockImplementation(async (dId) => {
         callCount++;
         if (callCount === 1) {
           firstRestoreActive = true;

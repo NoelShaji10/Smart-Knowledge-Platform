@@ -1,4 +1,5 @@
-import { lockAccessRevision, withUserContext } from '@knowledge/database';
+import { observe } from '@knowledge/config';
+import { lockAccessRevision, lockActiveSession, withUserContext } from '@knowledge/database';
 import { ACCESS_CHANNEL, getRedisClient } from '@knowledge/redis';
 import type { ClientConnection } from './room-manager';
 
@@ -54,6 +55,7 @@ export class AccessDispatch {
 
   private reject(group: Batch) {
     if (this.groups.get(group.key) === group) this.groups.delete(group.key);
+    if (group.queue.length) observe('dispatchRejected', group.queue.length);
     group.queue.length = group.bytes = 0;
     for (const peer of group.peers) {
       peer.editHandle = undefined;
@@ -63,7 +65,8 @@ export class AccessDispatch {
   }
 
   attach(peer: ClientConnection, revision: string) {
-    const key = peer.workspaceId + ':' + revision;
+    // Nested sends reuse a lock only within the same session and JWT deadline.
+    const key = [peer.workspaceId, revision, peer.userId, peer.sessionId, peer.accessExpiresAt].join(':');
     const group: Batch = this.groups.get(key) ?? {
       key, peers: new Set(), queue: [], busy: false, locked: false, bytes: 0,
     };
@@ -94,10 +97,11 @@ export class AccessDispatch {
       while (group.queue.length) {
         const { peer } = group.queue[0];
         // Discard even a late successful query once the deadline expires.
+        const started = performance.now();
         const timer = setTimeout(() => this.reject(group), 2000);
         try {
           await withUserContext(peer.userId, async db => {
-            if (await lockAccessRevision(db, peer.workspaceId) !== revision) {
+            if (!await lockActiveSession(db, peer) || await lockAccessRevision(db, peer.workspaceId) !== revision) {
               this.reject(group);
               return;
             }
@@ -105,6 +109,7 @@ export class AccessDispatch {
             try {
               const start = performance.now();
               for (let n = 0; n < 32 && group.queue.length; n++) {
+                if (Date.now() >= peer.accessExpiresAt!) return this.reject(group);
                 const task = group.queue.shift()!;
                 group.bytes -= task.bytes;
                 if (group.peers.has(task.peer) && task.peer.ws.readyState === 1) task.run();
@@ -112,7 +117,7 @@ export class AccessDispatch {
               }
             } finally { group.locked = false; }
           });
-        } finally { clearTimeout(timer); }
+        } finally { clearTimeout(timer); observe('dispatchMs', performance.now() - started); }
       }
     } catch {
       this.reject(group);
@@ -125,6 +130,7 @@ export class AccessDispatch {
 export function sendProtected(peer: ClientConnection, payload: Uint8Array) {
   const send = () => {
     if (peer.ws.readyState !== 1) return;
+    if (peer.ws.bufferedAmount > 8 * 1024 * 1024) return peer.ws.terminate();
     try { peer.ws.send(payload, { binary: true }); }
     catch { peer.ws.terminate(); }
   };

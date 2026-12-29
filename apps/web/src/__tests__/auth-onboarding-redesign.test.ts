@@ -28,7 +28,7 @@ vi.mock('next/navigation', () => ({
   usePathname: () => '/login',
 }));
 
-const el = React.createElement as any;
+const el = React.createElement as (component: React.ElementType, props?: object | null, ...children: React.ReactNode[]) => React.ReactElement;
 
 function setInputValue(input: HTMLInputElement, value: string) {
   act(() => {
@@ -72,7 +72,7 @@ describe('Phase 6: Authentication & Onboarding UI Redesign Test Suite', () => {
     authOverrides = {},
     workspaceOverrides = {},
   ) => {
-    const authValue: any = {
+    const authValue = {
       user: null,
       loading: false,
       isNetworkError: false,
@@ -86,7 +86,7 @@ describe('Phase 6: Authentication & Onboarding UI Redesign Test Suite', () => {
       ...authOverrides,
     };
 
-    const workspaceValue: any = {
+    const workspaceValue = {
       workspaces: [],
       currentWorkspace: null,
       loading: false,
@@ -478,9 +478,18 @@ describe('Phase 6: Authentication & Onboarding UI Redesign Test Suite', () => {
       expect(container.textContent).toContain('Please wait while we confirm your cryptographic verification challenge...');
     });
 
+    it('waits for session initialization before consuming a single-use verification link', async () => {
+      mockSearchParams = new URLSearchParams({ token: 'tok_wait' });
+      const verify = vi.spyOn(api, 'verifyEmail').mockResolvedValue({ ok: true, emailVerified: true, message: 'Verified' });
+      await renderWithProviders(el(VerifyEmailPage), { loading: true });
+      expect(verify).not.toHaveBeenCalled();
+      await renderWithProviders(el(VerifyEmailPage), { loading: false });
+      expect(verify).toHaveBeenCalledTimes(1);
+    });
+
     it('renders success state when verification succeeds', async () => {
       mockSearchParams = new URLSearchParams({ token: 'tok_valid_test' });
-      vi.spyOn(api, 'verifyEmail').mockResolvedValueOnce({ success: true, message: 'Email verified' } as any);
+      vi.spyOn(api, 'verifyEmail').mockResolvedValueOnce({ ok: true, emailVerified: true, message: 'Email verified' });
 
       await renderWithProviders(el(VerifyEmailPage));
 
@@ -525,7 +534,7 @@ describe('Phase 6: Authentication & Onboarding UI Redesign Test Suite', () => {
     it('handles resending verification email successfully', async () => {
       const mockRequestVerification = vi
         .spyOn(api, 'requestEmailVerification')
-        .mockResolvedValueOnce({ success: true, message: 'Sent' } as any);
+        .mockResolvedValueOnce({ ok: true, message: 'Sent' });
 
       await renderWithProviders(el(VerifyEmailPage));
 
@@ -632,17 +641,17 @@ describe('Phase 6: Authentication & Onboarding UI Redesign Test Suite', () => {
 
   describe('6. Registration Delivery Feedback & AuthContext', () => {
     it('exposes verificationEmailSent: true and sets registrationNotice in AuthContext', async () => {
-      vi.spyOn(api, 'refresh').mockResolvedValueOnce(null as any);
+      vi.spyOn(api, 'refresh').mockResolvedValueOnce(null as unknown as Awaited<ReturnType<typeof api.refresh>>);
       const mockApiRegister = vi.spyOn(api, 'register').mockResolvedValueOnce({
         user: { id: 'u5', email: 'newuser@example.com', displayName: 'New User' },
         accessToken: 'mock_jwt_token',
         verificationEmailSent: true,
         message: 'Registration successful. A verification email has been sent to your inbox.',
-      } as any);
+      });
 
-      let contextVal: any = null;
+      let contextVal!: NonNullable<React.ContextType<typeof AuthContext>>;
       function TestConsumer() {
-        contextVal = React.useContext(AuthContext);
+        contextVal = React.useContext(AuthContext)!;
         return el('div', null, contextVal?.user?.displayName || 'no user');
       }
 
@@ -650,7 +659,7 @@ describe('Phase 6: Authentication & Onboarding UI Redesign Test Suite', () => {
         root.render(el(AuthProvider, null, el(TestConsumer)));
       });
 
-      let regResult: any = null;
+      let regResult!: Awaited<ReturnType<typeof contextVal.register>>;
       await act(async () => {
         regResult = await contextVal.register('New User', 'newuser@example.com', 'password123');
       });
@@ -673,16 +682,16 @@ describe('Phase 6: Authentication & Onboarding UI Redesign Test Suite', () => {
     });
 
     it('exposes verificationEmailSent: false and sets failure registrationNotice in AuthContext', async () => {
-      vi.spyOn(api, 'refresh').mockResolvedValueOnce(null as any);
+      vi.spyOn(api, 'refresh').mockResolvedValueOnce(null as unknown as Awaited<ReturnType<typeof api.refresh>>);
       const mockApiRegister = vi.spyOn(api, 'register').mockResolvedValueOnce({
         user: { id: 'u6', email: 'smtp_fail@example.com', displayName: 'SMTP Fail' },
         accessToken: 'mock_jwt_token_2',
         verificationEmailSent: false,
-      } as any);
+      });
 
-      let contextVal: any = null;
+      let contextVal!: NonNullable<React.ContextType<typeof AuthContext>>;
       function TestConsumer() {
-        contextVal = React.useContext(AuthContext);
+        contextVal = React.useContext(AuthContext)!;
         return el('div', null, contextVal?.user?.displayName || 'no user');
       }
 
@@ -690,7 +699,7 @@ describe('Phase 6: Authentication & Onboarding UI Redesign Test Suite', () => {
         root.render(el(AuthProvider, null, el(TestConsumer)));
       });
 
-      let regResult: any = null;
+      let regResult!: Awaited<ReturnType<typeof contextVal.register>>;
       await act(async () => {
         regResult = await contextVal.register('SMTP Fail', 'smtp_fail@example.com', 'password123');
       });

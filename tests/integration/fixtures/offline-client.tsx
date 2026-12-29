@@ -1,6 +1,7 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { DocumentEditor } from '@/components/editor/DocumentEditor';
+import { VersionHistoryPanel } from '@/components/documents/VersionHistoryPanel';
 import { ToastProvider } from '@/components/ui/Toast';
 import { AuthContext } from '@/contexts/AuthContext';
 import { api, ApiError, setAccessToken, getAccessToken } from '@/lib/api';
@@ -78,6 +79,43 @@ async function smoke() {
   await until(() => editor()?.textContent?.includes('New server copy') &&
     !editor()?.textContent?.includes('Authorized copy'), 'old bytes survived reconnect');
   assert(!(await readConfirmed(scope))!.getText('private').length, 'offline upload');
+  await api.createVersion(workspace, docId);
+  await api.updateDocument(workspace, docId, { contentText: 'Later draft' });
+  await until(() => editor()?.textContent?.includes('Later draft'), 'live draft');
+  await api.createVersion(workspace, docId);
+  const panel = document.body.appendChild(document.createElement('div'));
+  const history = createRoot(panel);
+  let restored = false;
+  history.render(<ToastProvider><VersionHistoryPanel workspaceId={workspace} documentId={docId}
+    onClose={() => {}} onVersionRestored={() => { restored = true; }} /></ToastProvider>);
+  const buttons = (label: string) => Array.from(panel.querySelectorAll('button'))
+    .filter(button => button.textContent?.trim() === label);
+  await until(() => buttons('Preview').length === 2, 'two checkpoints');
+  buttons('Preview')[1].click();
+  await until(() => buttons('Restore This Version').length, 'preview restore');
+  buttons('Restore This Version')[0].click();
+  await until(() => buttons('Confirm Restore').length, 'explicit confirmation');
+  assert(!restored && panel.textContent?.includes('Unconfirmed edits'), 'missing restore warning');
+  const originalFetch = window.fetch;
+  const retryIds: string[] = [];
+  window.fetch = async (input, init) => {
+    const response = await originalFetch(input, init);
+    if (String(input).endsWith('/restore') && init?.method === 'POST') {
+      retryIds.push(new Headers(init.headers).get('Idempotency-Key') || '');
+      if (retryIds.length === 1 && response.ok) throw new TypeError('Lost restore receipt');
+    }
+    return response;
+  };
+  buttons('Confirm Restore')[0].click();
+  await until(() => panel.textContent?.includes('Restore outcome unknown'), 'ambiguous restore guidance');
+  buttons('Confirm Restore')[0].click();
+  await until(() => restored && editor()?.isContentEditable && editor()?.textContent?.includes('New server copy')
+    && !editor()?.textContent?.includes('Later draft'), 'restored document after fresh sync');
+  assert((await api.listVersions(workspace, docId)).versions.length === 3, 'duplicate restore');
+  window.fetch = originalFetch;
+  assert(retryIds.length === 2 && retryIds[0] && retryIds[0] === retryIds[1], 'restore identity changed');
+  history.unmount();
+  panel.remove();
   assert((await fetch(location.pathname + '/downgrade',{method:'POST'})).ok,'role change');
   await until(() => title()?.disabled && !editor()?.isContentEditable &&
     document.body.textContent?.includes('View-Only mode'), 'viewer downgrade');
@@ -108,6 +146,6 @@ async function smoke() {
   assert(!canReadOffline(other) && !await readConfirmed(other),'account switch');
   second?.close();
   root.unmount();
-  await report('PASS real editor + WS, offline read, denied PATCH, fresh server content, viewer downgrade, persisted snapshot, cold launch, legacy retirement, blocked deletion, 15-minute cutoff, account switch, inactive purge and cross-tab logout');
+  await report('PASS real editor + WS, offline read, denied PATCH, fresh server content, preview confirmation, restore and reconnect, viewer downgrade, persisted snapshot, cold launch, legacy retirement, blocked deletion, 15-minute cutoff, account switch, inactive purge and cross-tab logout');
 }
 smoke().catch(error => report(String(error)));

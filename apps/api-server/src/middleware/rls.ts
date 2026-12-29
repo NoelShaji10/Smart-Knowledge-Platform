@@ -1,13 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
-import { createScopedDb, ScopedDb } from '@knowledge/database';
-
-declare global {
-  namespace Express {
-    interface Request {
-      db?: ScopedDb;
-    }
-  }
-}
+import { createScopedDb } from '@knowledge/database';
 
 export function rlsMiddleware(req: Request, _res: Response, next: NextFunction) {
   if (!req.user) {
@@ -15,6 +7,7 @@ export function rlsMiddleware(req: Request, _res: Response, next: NextFunction) 
     return;
   }
 
-  req.db = createScopedDb(req.user.userId, { ipAddress: req.ip, userAgent: req.get('user-agent') });
+  const { userId, sessionId, accessExpiresAt } = req.user;
+  req.db = createScopedDb(userId, { ipAddress: req.ip, userAgent: req.get('user-agent') }, { sessionId, accessExpiresAt });
   next();
 }

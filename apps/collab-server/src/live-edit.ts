@@ -1,5 +1,6 @@
 import { emitAuditEvent, sql, lockAccessRevision, documentAccess, withUserContext, type Database } from '@knowledge/database';
 import type { Kysely } from 'kysely';
+import { lockActiveSession, type SessionProof } from '@knowledge/database';
 import { getRoom, withDocumentLock, Y } from './room-manager';
 import { applyPlaintextCheckpoint, publishSnapshot } from './snapshot-service';
 
@@ -7,6 +8,7 @@ export class EditDenied extends Error {}
 export class EditConflict extends Error {}
 
 interface Edit {
+  session: SessionProof;
   userId: string;
   workspaceId: string;
   handle: string;
@@ -20,6 +22,7 @@ export async function applyLiveEdit(id: string, edit: Edit, proof?: () => Promis
   const room = getRoom(id);
   if (!room) throw new EditDenied();
   const connection = [...room.connections].find(c => c.editHandle === handle &&
+    c.sessionId === edit.session.sessionId &&
     c.userId === userId && c.workspaceId === workspaceId && c.documentId === id);
   async function checkConnection() {
     if (proof) {
@@ -28,12 +31,13 @@ export async function applyLiveEdit(id: string, edit: Edit, proof?: () => Promis
       return revision;
     }
     if (!room || room !== getRoom(id) || room.isClosing || room.isRestoring || !connection?.canEdit ||
+        !connection.accessExpiresAt || connection.accessExpiresAt <= Date.now() ||
         !room.connections.has(connection) || connection.ws.readyState !== 1) throw new EditDenied();
     return connection.accessRevision;
   }
   async function authorize(db: Kysely<Database>) {
     const revision = await checkConnection();
-    if (!revision || await lockAccessRevision(db, workspaceId) !== revision) {
+    if (!revision || !await lockActiveSession(db, edit.session) || await lockAccessRevision(db, workspaceId) !== revision) {
       throw new EditDenied();
     }
     const access = await documentAccess(db, workspaceId, [id]);

@@ -101,10 +101,10 @@ describe('Task 4: Workspace Invitation Acceptance Flow & Security Tests', () => 
       root.render(
         React.createElement(
           AuthContext.Provider,
-          { value: authContextValue as any },
+          { value: authContextValue as unknown as React.ContextType<typeof AuthContext> },
           React.createElement(
             WorkspaceContext.Provider,
-            { value: workspaceContextValue as any },
+            { value: workspaceContextValue as unknown as React.ContextType<typeof WorkspaceContext> },
             React.createElement(InvitationAcceptancePage, { params: { token } }),
           ),
         ),
@@ -143,7 +143,7 @@ describe('Task 4: Workspace Invitation Acceptance Flow & Security Tests', () => 
           logoutAll: vi.fn(),
           refreshUser: vi.fn(),
           clearError: vi.fn(),
-        } as any,
+        } as unknown as React.ContextType<typeof AuthContext>,
       },
       React.createElement(
         WorkspaceContext.Provider,
@@ -157,7 +157,7 @@ describe('Task 4: Workspace Invitation Acceptance Flow & Security Tests', () => 
             refreshWorkspaces: mockRefreshWorkspaces,
             loadWorkspace: vi.fn(),
             createWorkspace: vi.fn(),
-          } as any,
+          } as unknown as React.ContextType<typeof WorkspaceContext>,
         },
         React.createElement(InvitationAcceptancePage, { params: { token } }),
       ),

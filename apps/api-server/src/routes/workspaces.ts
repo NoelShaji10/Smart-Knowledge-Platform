@@ -156,7 +156,7 @@ workspaceRouter.post(
 workspaceRouter.patch(
   '/api/v1/workspaces/:workspaceId/members/:userId',
   requireWorkspace('admin'),
-  async (req: Request, res: Response, next: NextFunction) => {
+  async (req: Request, res: Response) => {
     try {
       const { role } = changeRoleSchema.parse(req.body);
       const targetUserId = req.params.userId;
@@ -181,7 +181,7 @@ workspaceRouter.patch(
 workspaceRouter.delete(
   '/api/v1/workspaces/:workspaceId/members/:userId',
   requireWorkspace('admin'),
-  async (req: Request, res: Response, next: NextFunction) => {
+  async (req: Request, res: Response) => {
     try {
       const targetUserId = req.params.userId;
 

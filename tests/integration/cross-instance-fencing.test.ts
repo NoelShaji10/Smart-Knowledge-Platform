@@ -1,5 +1,8 @@
+import { signalSnapshot } from '@knowledge/config';
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import * as storage from '@knowledge/storage';
+import { startPgBoss, stopPgBoss, QUEUE_INDEX_DOCUMENT } from '@knowledge/jobs';
+import { sql } from '@knowledge/database';
 import * as snapshots from '../../apps/collab-server/src/snapshot-service';
 import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -172,6 +175,34 @@ describe('Real Cross-Instance Distributed Fencing Integration Tests', () => {
     }
   });
 
+  it('publishes a real index job without consumers and preserves commits during queue failure', async () => {
+    const { id } = await createTestDoc('Queue isolation');
+    const boss = await startPgBoss('producer');
+    try {
+      const room = await getOrCreateRoom(id);
+      room.doc.getText('default').insert(0, 'First');
+      await createDocumentCheckpoint(id, workspaceId, userId);
+      await vi.waitFor(async () => {
+        const jobs = await sql<{ singletonkey: string; data: { version: number } }>`
+          SELECT singletonkey, data FROM pgboss.job WHERE name = ${QUEUE_INDEX_DOCUMENT}
+          AND data->>'documentId' = ${id} AND state = 'created'`.execute(getSystemDb());
+        expect(jobs.rows).toHaveLength(1);
+        expect(jobs.rows[0].singletonkey).toBe(id + ':' + jobs.rows[0].data.version);
+      });
+      const before = signalSnapshot().queueUnconfirmed?.count ?? 0;
+      const send = vi.spyOn(boss, 'send').mockRejectedValueOnce(new Error('queue offline'));
+      room.doc.getText('default').insert(5, ' second');
+      await createDocumentCheckpoint(id, workspaceId, userId);
+      expect(send).toHaveBeenCalled();
+      expect(signalSnapshot().queueUnconfirmed?.count).toBe(before + 1);
+      clearAllRooms();
+      expect((await getOrCreateRoom(id)).doc.getText('default').toString()).toBe('First second');
+    } finally {
+      clearAllRooms();
+      await stopPgBoss();
+    }
+  }, 15000);
+
   it('converts verified legacy recovery before reseeding a lost Redis counter', async () => {
     const { id } = await createTestDoc('Legacy recovery');
     const doc = new Y.Doc();
@@ -227,6 +258,11 @@ describe('Real Cross-Instance Distributed Fencing Integration Tests', () => {
     const room = await getOrCreateRoom(id);
     room.doc.getText('default').insert(0, 'First');
     const initial = await createDocumentCheckpoint(id, workspaceId, userId);
+    const epoch = async () => (await withSystemContext(db => db.selectFrom('documents')
+      .select('restore_epoch').where('id', '=', id).executeTakeFirstOrThrow())).restore_epoch;
+    expect(await epoch()).toBe(0);
+    await expect(restoreDocument(id, 999, userId)).rejects.toThrow('Version not found');
+    expect(await epoch()).toBe(0);
     room.doc.getText('default').insert(0, 'Second ');
     const options = { operationId: crypto.randomUUID() };
     const restoreOptions = { operationId: crypto.randomUUID() };
@@ -235,8 +271,10 @@ describe('Real Cross-Instance Distributed Fencing Integration Tests', () => {
       createDocumentCheckpoint(id, workspaceId, userId, 'manual', options),
       restoreDocument(id, 1, userId, restoreOptions),
     ]);
+    expect(await epoch()).toBe(1);
     expect((await createDocumentCheckpoint(id, workspaceId, userId, 'manual', options)).id).toBe(checkpoint.id);
     expect((await restoreDocument(id, 1, userId, restoreOptions)).newVersion.id).toBe(restored.newVersion.id);
+    expect(await epoch()).toBe(1);
     const current = await withSystemContext(db => db.selectFrom('documents').selectAll()
       .where('id', '=', id).executeTakeFirstOrThrow());
     const history = await withSystemContext(db => db.selectFrom('document_versions').selectAll()
@@ -272,6 +310,43 @@ describe('Real Cross-Instance Distributed Fencing Integration Tests', () => {
     expect((await getOrCreateRoom(id)).doc.getXmlFragment('default').toString()).toContain('<bold>Rich</bold>');
   });
 
+  it('bounds recovery through 60 seconds of continuous edits without numbered history', async () => {
+    const { id } = await createTestDoc('Continuous typing');
+    const room = await getOrCreateRoom(id);
+    const started = performance.now();
+    const captures = [started];
+    const admitted: number[] = [];
+    const put = storage.saveRecoverySnapshot;
+    const spy = vi.spyOn(storage, 'saveRecoverySnapshot').mockImplementation(async (...args) => {
+      if (args[0] === id) captures.push(performance.now());
+      return put(...args);
+    });
+    let maxAge = 0;
+    try {
+      while (performance.now() - started < 60000) {
+        admitted.push(performance.now());
+        room.doc.getText('default').insert(0, 'x');
+        await new Promise(resolve => setTimeout(resolve, 200));
+        const oldest = admitted[Math.max(0, room.lastPersistedSeq)];
+        if (oldest !== undefined) maxAge = Math.max(maxAge, performance.now() - oldest);
+      }
+      await flushRoomPersistence(room);
+      captures.push(performance.now());
+      const gap = Math.max(...captures.slice(1).map((at, index) => at - captures[index]));
+      console.info('continuous recovery', { edits: admitted.length, puts: spy.mock.calls.length, gap, maxAge });
+      expect(gap).toBeLessThanOrEqual(5000);
+      expect(maxAge).toBeLessThanOrEqual(10000);
+      expect(room.lastPersistedSeq).toBe(room.docSeq);
+      const row = await snapshots.readMetadata(id);
+      expect(row?.snapshot_version).toBe(0);
+      const saved = await loadRecoverySnapshot(id, row!.snapshot_key!);
+      expect(Buffer.from(saved!)).toEqual(Buffer.from(Y.encodeStateAsUpdate(room.doc)));
+    } finally {
+      spy.mockRestore();
+      clearAllRooms();
+    }
+  }, 75000);
+
   it('keeps the last commit when an uploaded PUT loses its response', async () => {
     const { id } = await createTestDoc('Interrupted PUT');
     const room = await getOrCreateRoom(id);
@@ -293,6 +368,30 @@ describe('Real Cross-Instance Distributed Fencing Integration Tests', () => {
     expect((await getOrCreateRoom(id)).doc.getText('default').toString()).toBe('Saved');
   });
 
+  it('retires stale state after a lost restore commit reply and retries against a fresh room', async () => {
+    const { id } = await createTestDoc('Ambiguous restore');
+    const room = await getOrCreateRoom(id);
+    room.doc.getText('default').insert(0, 'target');
+    await createDocumentCheckpoint(id, workspaceId, userId);
+    room.doc.getText('default').insert(0, 'draft');
+    const options = { operationId: crypto.randomUUID(), workspaceId };
+    const publish = snapshots.publishSnapshot;
+    const lost = vi.spyOn(snapshots, 'publishSnapshot').mockImplementationOnce(async (...args) => {
+      await publish(...args);
+      throw new Error('Lost commit reply');
+    });
+    try {
+      await expect(restoreDocument(id, 1, userId, options)).rejects.toThrow('Lost commit reply');
+      expect(getRoom(id)).toBeUndefined();
+      const next = await getOrCreateRoom(id);
+      expect(next.doc.getText('default').toString()).toBe('target');
+      const replay = await restoreDocument(id, 1, userId, options);
+      expect(replay.newVersion.version_number).toBe(2);
+      expect(Number(replay.document.restore_epoch)).toBe(1);
+      expect(getRoom(id)).toBe(next);
+    } finally { lost.mockRestore(); }
+  });
+
   it('never acknowledges an edit received while restore objects are staged', async () => {
     const { id } = await createTestDoc('Acknowledgement boundary');
     const room = await getOrCreateRoom(id);
@@ -305,7 +404,8 @@ describe('Real Cross-Instance Distributed Fencing Integration Tests', () => {
       return write(...args);
     });
     try {
-      await restoreDocument(id, 1, userId);
+      await expect(restoreDocument(id, 1, userId)).rejects.toThrow('Room changed while preparing restore');
+      expect((await snapshots.readMetadata(id))?.restore_epoch).toBe(0);
       expect(room.lastPersistedSeq).toBeLessThan(room.docSeq);
       expect(room.doc.getText('default').toString()).toContain('Concurrent');
       await flushRoomPersistence(room);
@@ -367,12 +467,15 @@ describe('Real Cross-Instance Distributed Fencing Integration Tests', () => {
       fail.mockRestore();
     }
     expect(persistenceHealth().blocked).toBe(1);
+    expect(signalSnapshot().saveRetry).toBeDefined();
     const conn: ClientConnection = { id: 'returning', userId, documentId: id, workspaceId, canEdit: true,
       effectiveRole: 'owner', ws: { readyState: 0 } as ClientConnection['ws'] };
     expect(await getOrCreateRoom(id, conn)).toBe(room);
     expect(room.doc.getText('default').toString()).toBe('Retained');
     await vi.waitFor(() => expect(room.lastPersistedSeq).toBe(room.docSeq), { timeout: 3000 });
     expect(getRoom(id)).toBe(room);
+    expect(signalSnapshot().saveAckMs?.last).toBeGreaterThan(0);
+    expect(persistenceHealth().blocked).toBe(0);
     room.doc.getText('default').insert(0, 'More ');
     const save = flushRoomPersistence(room);
     removeConnectionFromRoom(room, conn);
@@ -1361,7 +1464,7 @@ describe('Real Cross-Instance Distributed Fencing Integration Tests', () => {
     await redis.del(`fence:document:${docId}`);
   });
 
-  it('15. BLK-3 Regression: In-flight background persistence does not evict active room or disconnect clients during restoreDocument()', async () => {
+  it('15. waits for in-flight persistence and retires old connections only after restore commits', async () => {
     const doc = await createTestDoc('In-Flight Persistence Non-Eviction Doc');
     const docId = doc.id;
 
@@ -1420,19 +1523,19 @@ describe('Real Cross-Instance Distributed Fencing Integration Tests', () => {
 
     // 4. Start restoreDocument() while inFlightPersistence is running
     const restorePromise = restoreDocument(docId, 1, userId);
+    expect(wsClosed).toBe(false);
+    expect(getRoom(docId)).toBe(room);
     const result = await restorePromise;
 
     // 5. VERIFICATION:
     expect(result.newVersion).toBeDefined();
     expect(inFlightSettled).toBe(true);
 
-    // Active room MUST NOT be evicted!
-    expect(getRoom(docId)).toBe(room);
-    expect(room.isClosing).toBeFalsy();
-
-    // Client connection MUST NOT receive WebSocket close code 4009!
-    expect(wsClosed).toBe(false);
-    expect(wsCloseCode).toBe(0);
+    expect(getRoom(docId)).toBeUndefined();
+    expect(room.isClosing).toBe(true);
+    expect(wsClosed).toBe(true);
+    expect(wsCloseCode).toBe(4009);
+    expect((await getOrCreateRoom(docId)).doc.getText('default').toString()).toBe('Historical Version 1');
 
     // Room Y.Doc must have converged to restored content
     expect(room.doc.getText('default').toString()).toBe('Historical Version 1');

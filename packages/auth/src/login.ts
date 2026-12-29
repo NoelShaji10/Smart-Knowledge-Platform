@@ -37,12 +37,12 @@ export async function loginUser(dbOrParams: Kysely<Database> | LoginParams, para
       .select(['workspace_id as id', 'role'])
       .execute();
 
+    const refreshTokenData = await issueRefreshToken(db, user.id);
     const accessToken = issueAccessToken(
       { id: user.id, email: user.email, emailVerified: user.email_verified },
       memberships,
+      refreshTokenData.familyId,
     );
-
-    const refreshTokenData = await issueRefreshToken(db, user.id);
 
     await emitAuditEvent(db, {
       ...actualParams.auditContext, workspaceId: null, actorId: user.id, action: 'auth.login',

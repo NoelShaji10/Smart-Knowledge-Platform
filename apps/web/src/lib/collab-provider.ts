@@ -64,6 +64,17 @@ export class CollabProvider {
   private acknowledgedLocalRev = 0;
   private pendingSaves = new Set<number>();
   private committedGeneration = 0;
+  private proofAttempt = 0;
+
+  private async confirmBytes(ws: WebSocket, digest: Uint8Array) {
+    if (!this.options.onConfirmed || digest.length !== 32 || !globalThis.crypto?.subtle) return;
+    const attempt = ++this.proofAttempt;
+    const bytes = Y.encodeStateAsUpdate(this.doc).slice();
+    const actual = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+    if (this.ws !== ws || this.isDestroyed || this.status !== 'connected' ||
+        attempt !== this.proofAttempt || this.isDirty) return;
+    if (actual.every((value, i) => value === digest[i])) this.options.onConfirmed(bytes);
+  }
   private latestPersistedSeq = 0;
   private latestErrorSeq = 0;
 
@@ -144,8 +155,8 @@ export class CollabProvider {
         const encoder = encoding.createEncoder();
         encoding.writeVarUint(encoder, MESSAGE_PERSISTENCE);
         this.ws.send(encoding.toUint8Array(encoder));
-      } catch (err) {
-        console.error('[CollabProvider] Failed to send persistence flush request:', err);
+      } catch {
+        console.error('[CollabProvider] Failed to send persistence flush request');
       }
     }
   }
@@ -162,8 +173,8 @@ export class CollabProvider {
         syncProtocol.writeUpdate(encoder, update);
         encoding.writeVarUint(encoder, this.localEditRev);
         this.ws.send(encoding.toUint8Array(encoder));
-      } catch (err) {
-        console.error('[CollabProvider] Failed to send document update over WebSocket:', err);
+      } catch {
+        console.error('[CollabProvider] Failed to send document update over WebSocket');
       }
     }
   };
@@ -180,15 +191,19 @@ export class CollabProvider {
         encoding.writeVarUint(encoder, MESSAGE_YJS_AWARENESS);
         encoding.writeVarUint8Array(encoder, awarenessUpdate);
         this.ws.send(encoding.toUint8Array(encoder));
-      } catch (err) {
-        console.error('[CollabProvider] Failed to send awareness update over WebSocket:', err);
+      } catch {
+        console.error('[CollabProvider] Failed to send awareness update over WebSocket');
       }
     }
   };
 
+  private scheduledReconnects = 0;
+  get reconnectCount() { return this.scheduledReconnects; }
+
   private scheduleReconnect(): void {
     if (this.isDestroyed || this.reconnectTimeout) return;
 
+    this.scheduledReconnects++;
     // Calculate delay with ±20% jitter
     const jitterFactor = 0.8 + Math.random() * 0.4;
     const delay = Math.min(this.maxBackoffMs, Math.round(this.currentBackoffMs * jitterFactor));
@@ -350,7 +365,6 @@ export class CollabProvider {
               if (step === syncProtocol.messageYjsSyncStep2 && this.status !== 'connected') {
                 this.updateStatus('connected');
                 this.options.onView?.(this.doc, false);
-                this.options.onConfirmed?.(bytes);
               }
             }
           } else if (messageType === 3) {
@@ -372,22 +386,25 @@ export class CollabProvider {
               this.pendingSaves.add(seq);
               this.updatePersistenceState('saving');
             } else if (status === PERSISTENCE_STATUS_PERSISTED) {
+              if (seq < this.latestPersistedSeq) return;
+              let digest: Uint8Array | undefined;
               // Older servers can report room status but cannot prove local update inclusion.
               if (decoding.hasContent(decoder)) {
                 const revision = decoding.readVarUint(decoder);
                 const generation = decoding.readVarUint(decoder);
                 if (generation < this.committedGeneration || revision > this.localEditRev) return;
+                if (decoding.hasContent(decoder)) digest = decoding.readVarUint8Array(decoder);
+                if (generation > this.committedGeneration) this.proofAttempt++;
                 this.committedGeneration = generation;
                 if (generation > 0) this.acknowledgedLocalRev = Math.max(this.acknowledgedLocalRev, revision);
               }
-              if (seq < this.latestPersistedSeq) return;
               this.latestPersistedSeq = seq;
               this.pendingSaves.forEach(pending => {
                 if (pending <= seq) this.pendingSaves.delete(pending);
               });
-              if (!this.isDirty && this.status === 'connected' && this.committedGeneration > 0) {
+              if (!this.isDirty && this.status === 'connected') {
                 if (this.acknowledgedLocalRev > 0) this.unconfirmed = false;
-                this.options.onConfirmed?.(Y.encodeStateAsUpdate(this.doc));
+                if (digest) void this.confirmBytes(ws, digest).catch(() => { /* retain previous proof */ });
               }
               this.updatePersistenceState(this.isDirty ? 'editing' : this.unconfirmed ? 'error' : 'persisted');
             } else if (status === PERSISTENCE_STATUS_ERROR) {
@@ -418,8 +435,8 @@ export class CollabProvider {
               }
             }
           }
-        } catch (err) {
-          console.error('[CollabProvider] Error processing incoming message:', err);
+        } catch {
+          console.error('[CollabProvider] Error processing incoming message');
         }
       };
 

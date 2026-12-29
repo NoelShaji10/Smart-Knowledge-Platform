@@ -15,6 +15,8 @@
     "@types/jsonwebtoken": "^9.0.6",
     "@types/node": "^20.11.30",
     "@types/supertest": "^6.0.2",
+    "@typescript-eslint/eslint-plugin": "8.46.4",
+    "@typescript-eslint/parser": "8.46.4",
     "argon2": "^0.40.1",
     "eslint": "^8.57.0",
     "jsonwebtoken": "^9.0.2",

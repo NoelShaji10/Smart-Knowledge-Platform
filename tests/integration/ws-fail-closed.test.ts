@@ -149,6 +149,11 @@ it.each(['api-server', 'collab-server'])('rejects reused production keys before 
     ], {
       timeout: 15000, env: {
         ...process.env, NODE_ENV: 'production', API_PORT: '0', COLLAB_PORT: '0',
+        // Supply a valid runtime-only profile so the reused-key check is decisive.
+        MIGRATION_DATABASE_URL: undefined, COLLAB_INSTANCE_ID: '', COLLAB_PEERS: '',
+        DATABASE_URL: 'postgres://knowledge_app:synthetic@127.0.0.1:1/knowledge_test',
+        WEB_APP_URL: 'https://alpha.invalid', REDIS_URL: 'redis://127.0.0.1:1/1',
+        MINIO_ENDPOINT: 'http://127.0.0.1:1', MINIO_ACCESS_KEY: 'fixture', MINIO_SECRET_KEY: 'fixture-secret',
         EMAIL_PROVIDER: 'smtp', SMTP_HOST: 'localhost', SMTP_USER: 'test', SMTP_PASS: 'test',
         EMAIL_ENCRYPTION_KEY: crypto.randomBytes(32).toString('hex'),
         JWT_SECRET: key, INTERNAL_SERVICE_KEY: key,

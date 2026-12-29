@@ -18,23 +18,27 @@ export function rateLimiter(opts: RateLimiterOptions) {
 
     try {
       const redis = getRedisClient();
-      const count = await redis.incr(key);
-
-      if (count === 1) {
-        await redis.expire(key, opts.windowSeconds);
-      }
+      const [count, ttl] = await redis.eval(`
+        local count = redis.call('INCR', KEYS[1])
+        local ttl = redis.call('TTL', KEYS[1])
+        if count == 1 or ttl < 0 then
+          redis.call('EXPIRE', KEYS[1], ARGV[1])
+          ttl = tonumber(ARGV[1])
+        end
+        return {count, ttl}
+      `, 1, key, opts.windowSeconds) as [number, number];
 
       if (count > opts.maxRequests) {
-        const ttl = await redis.ttl(key);
+        res.setHeader('Retry-After', String(Math.max(1, ttl)));
         res.status(429).json({
           error: 'Too many requests',
-          retryAfter: ttl > 0 ? ttl : opts.windowSeconds,
+          retryAfter: Math.max(1, ttl),
         });
         return;
       }
 
       next();
-    } catch (err) {
+    } catch {
       if (failClosed) {
         res.status(503).json({ error: 'Rate limiter unavailable' });
         return;

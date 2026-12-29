@@ -1,5 +1,6 @@
+import { observe } from '@knowledge/config';
 import type { VersionGuard } from './version-authority';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { Kysely } from 'kysely';
 import type { Database } from '@knowledge/database';
 import type { VersionTrigger } from '@knowledge/types';
@@ -25,18 +26,22 @@ export function getAuthoritativeDefaultType(doc: Y.Doc): Y.XmlFragment | Y.Text 
   if (shared instanceof Y.XmlFragment) return shared;
   if (shared instanceof Y.Text) return shared;
 
-  if (shared && (shared as any)._start) {
-    const item = (shared as any)._start;
+  if (shared && shared._start) {
+    // A restored text root can start with deleted structs. Infer the type
+    // from its first surviving item when hydrating a fresh connection.
+    let item: Y.Item | null = shared._start;
+    while (item?.deleted) item = item.right;
+    if (!item) return doc.getXmlFragment('default');
     if (
-      item?.content?.type instanceof Y.XmlElement ||
-      item?.content?.type instanceof Y.XmlText ||
-      item?.content?.type instanceof Y.XmlFragment ||
+      (item.content as { type?: unknown }).type instanceof Y.XmlElement ||
+      (item.content as { type?: unknown }).type instanceof Y.XmlText ||
+      (item.content as { type?: unknown }).type instanceof Y.XmlFragment ||
       item?.content?.constructor?.name === 'ContentType'
     ) {
       return doc.getXmlFragment('default');
     }
     if (
-      item?.content?.str !== undefined ||
+      (item.content as { str?: unknown }).str !== undefined ||
       item?.content?.constructor?.name === 'ContentString' ||
       item?.content?.constructor?.name === 'ContentFormat'
     ) {
@@ -60,7 +65,7 @@ export function extractSearchableText(doc: Y.Doc): string {
       const txt = extractXmlText(defaultType).trim();
       if (txt) parts.push(txt);
     }
-  } catch {}
+  } catch { /* Best effort only. */ }
 
   for (const [name, type] of doc.share.entries()) {
     if (name === 'default') continue;
@@ -96,10 +101,20 @@ export function extractXmlText(node: Y.XmlFragment | Y.XmlElement | Y.XmlText): 
 
 export const publicationGuards = new WeakMap<Y.Doc, (epoch: number) => Promise<void>>();
 export function adoptGeneration(doc: Y.Doc, generation: number) {
+  if (generation !== recoveryGeneration(doc)) confirmedDigests.delete(doc);
   generations.set(doc, generation);
 }
 
 const generations = new WeakMap<Y.Doc, number>();
+const confirmedDigests = new WeakMap<Y.Doc, Uint8Array>();
+
+export function confirmedDigest(doc: Y.Doc) {
+  return confirmedDigests.get(doc);
+}
+
+function recordDigest(doc: Y.Doc, bytes: Uint8Array) {
+  confirmedDigests.set(doc, createHash('sha256').update(bytes).digest());
+}
 
 export function recoveryGeneration(doc: Y.Doc): number {
   return generations.get(doc) ?? 0;
@@ -146,6 +161,15 @@ export function applyPlaintextCheckpoint(doc: Y.Doc, value: string) {
 }
 
 export async function loadRoomSnapshot(documentId: string, doc: Y.Doc, manual = false): Promise<boolean> {
+  confirmedDigests.delete(doc);
+  const empty = doc.store.clients.size === 0 && !doc.store.pendingDs && !doc.store.pendingStructs;
+  const loaded = await hydrate(documentId, doc, manual);
+  // Generation zero may represent authoritative SQL plaintext or a legacy import.
+  if (empty && !manual && !recoveryGeneration(doc)) recordDigest(doc, Y.encodeStateAsUpdate(doc));
+  return loaded;
+}
+
+async function hydrate(documentId: string, doc: Y.Doc, manual: boolean): Promise<boolean> {
   const row = await readMetadata(documentId);
   if (!row) throw new Error('Document not found');
   generations.set(doc, Number(row.recovery_generation ?? 0));
@@ -154,6 +178,7 @@ export async function loadRoomSnapshot(documentId: string, doc: Y.Doc, manual = 
     const bytes = await loadRecoverySnapshot(documentId, row.snapshot_key);
     if (!bytes?.length) throw new Error('Missing committed recovery snapshot');
     Y.applyUpdate(doc, bytes);
+    recordDigest(doc, bytes);
     if (manual) applyPlaintextCheckpoint(doc, row.content_text);
     return true;
   }
@@ -219,9 +244,10 @@ export async function priorOperation(id: string, history: History) {
     const newVersion = await db.selectFrom('document_versions').where('document_id', '=', id)
       .where('operation_id', '=', operationId).selectAll().executeTakeFirst();
     if (!newVersion) return;
+    // Take the document lock before the revision lock, as on first publication.
     const document = await db.selectFrom('documents').where('id', '=', id)
-      .selectAll().executeTakeFirstOrThrow();
-    if (newVersion.trigger !== history.trigger || newVersion.created_by !== (history.actor ?? document.created_by) ||
+      .selectAll().forShare().executeTakeFirstOrThrow();
+    if (newVersion.trigger !== history.trigger || newVersion.created_by !== (history.actor ?? null) ||
         (history.workspaceId && history.workspaceId !== document.workspace_id) || document.is_archived) {
       throw new Error('Conflicting snapshot operation');
     }
@@ -246,7 +272,21 @@ function maxVersion(db: Kysely<Database>, id: string) {
 }
 
 // Capture bytes and text before yielding. The room may receive more edits during storage I/O.
-export async function publishSnapshot(
+export async function publishSnapshot(...args: Parameters<typeof publish>) {
+  const start = performance.now();
+  try {
+    const result = await publish(...args);
+    observe('publishOk');
+    return result;
+  } catch (error) {
+    observe('publishFailed');
+    throw error;
+  } finally {
+    observe('publishMs', performance.now() - start);
+  }
+}
+
+async function publish(
   id: string, doc: Y.Doc, lock: LockContext, history?: History,
   token = lock.fencingToken, source = doc,
   edit?: { actor?: string; title?: string; authorize?: (db: Kysely<Database>) => Promise<void> },
@@ -315,7 +355,7 @@ export async function publishSnapshot(
       lock.assertLockValid();
       return { document, newVersion: undefined };
     }
-    const actor = history.actor ?? before.created_by;
+    const actor = history.actor ?? null;
     const newVersion = await db.insertInto('document_versions').values({
       document_id: id, version_number: next, snapshot_key: versionKey, operation_id: operationId,
       title: history.title ?? current.title, content_text: content, created_by: actor,
@@ -332,6 +372,8 @@ export async function publishSnapshot(
     return { document, newVersion };
   });
   generations.set(source, generation);
+  // The live document may already contain later edits.
+  recordDigest(source, bytes);
   // Queue availability must not delay a durable acknowledgement.
   void enqueueIndex(id, generation, before.workspace_id);
   return result;
@@ -339,8 +381,14 @@ export async function publishSnapshot(
 
 async function enqueueIndex(documentId: string, version: number, workspaceId: string) {
   try {
-    await getPgBoss().send(QUEUE_INDEX_DOCUMENT, { documentId, version, workspaceId });
+    const job = await getPgBoss().send(QUEUE_INDEX_DOCUMENT, { documentId, version, workspaceId },
+      { singletonKey: documentId + ':' + version });
+    if (!job) {
+      observe('queueUnconfirmed');
+      console.warn('[collab-server] Index job unconfirmed', documentId, version);
+    }
   } catch {
+    observe('queueUnconfirmed');
     console.warn('[collab-server] Index enqueue failed', documentId, version);
   }
 }

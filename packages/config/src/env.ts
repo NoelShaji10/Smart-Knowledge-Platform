@@ -4,8 +4,11 @@ import path from 'path';
 import { isIP } from 'node:net';
 import crypto from 'crypto';
 
-dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
-dotenv.config({ path: '.env' });
+// Production entrypoints receive only the credentials injected into that process.
+if (process.env.NODE_ENV !== 'production') {
+  dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
+  dotenv.config({ path: '.env' });
+}
 if (process.env.NODE_ENV !== 'production' && !process.env.DATABASE_URL) {
   dotenv.config({ path: path.resolve(__dirname, '../../../.env.test') });
   dotenv.config({ path: '.env.test' });
@@ -46,11 +49,12 @@ export const baseEnvSchema = z.object({
   EMAIL_PROVIDER: z.enum(['mock', 'smtp']).optional(),
   EMAIL_FROM: z.string().email().default('no-reply@knowledgeplatform.local'),
   WEB_APP_URL: z.string().url().default('http://localhost:3000'),
+  TRUSTED_PROXY_IP: z.string().refine(privateAddress, 'Use a single private proxy IP').optional(),
   SMTP_HOST: z.string().optional(),
   SMTP_PORT: z.coerce.number().int().positive().default(587),
   SMTP_USER: z.string().optional(),
   SMTP_PASS: z.string().optional(),
-  SMTP_SECURE: z.coerce.boolean().default(false),
+  SMTP_SECURE: z.enum(['true', 'false']).default('false').transform(value => value === 'true'),
   EMAIL_ENCRYPTION_KEY: z.string().optional(),
   EMAIL_ENCRYPTION_KEY_ID: z.string().min(1).default('v1'),
   EMAIL_PREVIOUS_ENCRYPTION_KEYS: z.string().optional(),
@@ -102,7 +106,8 @@ function productionSecret(value: string): Buffer | undefined {
   return bytes;
 }
 
-export const envSchema = baseEnvSchema
+type Runtime = 'api-server' | 'collab-server' | 'workers';
+const schemaFor = (role?: Runtime) => baseEnvSchema
   .transform((data) => {
     // In production, default to 'smtp' if not set; in dev/test default to 'mock'
     const provider = data.EMAIL_PROVIDER ?? (data.NODE_ENV === 'production' ? 'smtp' : 'mock');
@@ -129,6 +134,8 @@ export const envSchema = baseEnvSchema
       const jwt = productionSecret(data.JWT_SECRET);
       const service = productionSecret(data.INTERNAL_SERVICE_KEY);
       for (const [field, key] of [['JWT_SECRET', jwt], ['INTERNAL_SERVICE_KEY', service]] as const) {
+        if (role && role !== 'api-server' && field === 'JWT_SECRET') continue;
+        if (role === 'workers' && field === 'INTERNAL_SERVICE_KEY') continue;
         if (!key) ctx.addIssue({ code: 'custom', path: [field],
           message: 'Supply at least 32 random bytes encoded as hex or base64' });
       }
@@ -172,7 +179,7 @@ export const envSchema = baseEnvSchema
     }
 
     // 3. SMTP configuration validation
-    if (data.EMAIL_PROVIDER === 'smtp') {
+    if (data.EMAIL_PROVIDER === 'smtp' && role !== 'collab-server') {
       if (!data.SMTP_HOST || data.SMTP_HOST.trim().length === 0) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -201,7 +208,7 @@ export const envSchema = baseEnvSchema
 
     // 4. Token payload encryption key validation
     if (data.NODE_ENV === 'production') {
-      if (!data.EMAIL_ENCRYPTION_KEY || data.EMAIL_ENCRYPTION_KEY.trim().length === 0) {
+      if (role !== 'collab-server' && !data.EMAIL_ENCRYPTION_KEY?.trim()) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['EMAIL_ENCRYPTION_KEY'],
@@ -262,7 +269,46 @@ export const envSchema = baseEnvSchema
     }
   });
 
+export const envSchema = schemaFor();
 export type Env = z.infer<typeof envSchema>;
+const schemas = {
+  'api-server': schemaFor('api-server'),
+  'collab-server': schemaFor('collab-server'),
+  workers: schemaFor('workers'),
+};
+let runtime: Runtime | undefined;
+
+export function runtimeEnvironment(role: Runtime, source: NodeJS.ProcessEnv): Env {
+  if (source.NODE_ENV !== 'production') return parseEnv(source);
+  const required = ['DATABASE_URL', 'WEB_APP_URL'];
+  if (role !== 'workers') required.push('REDIS_URL', 'MINIO_ENDPOINT', 'MINIO_ACCESS_KEY', 'MINIO_SECRET_KEY');
+  for (const name of required) {
+    if (!source[name]?.trim()) throw new Error('Missing production setting ' + name);
+  }
+  if (source.MIGRATION_DATABASE_URL || source.COLLAB_PEERS || source.COLLAB_INSTANCE_ID) {
+    throw new Error('Migration credentials and distributed mode are unavailable in this release');
+  }
+  const env = schemas[role].parse(source);
+  const origin = new URL(env.WEB_APP_URL);
+  if (origin.protocol !== 'https:' || origin.origin !== env.WEB_APP_URL) throw new Error('Expected HTTPS web origin');
+  const db = new URL(env.DATABASE_URL);
+  if (db.username !== 'knowledge_app' || !db.password || db.password === 'knowledge_app') {
+    throw new Error('Expected dedicated PostgreSQL runtime credentials');
+  }
+  if (role !== 'workers' && [env.MINIO_ACCESS_KEY, env.MINIO_SECRET_KEY].includes('minioadmin')) {
+    throw new Error('Default storage credentials are forbidden');
+  }
+  return { ...env, MIGRATION_DATABASE_URL: '',
+    JWT_SECRET: role === 'api-server' ? env.JWT_SECRET : '',
+    INTERNAL_SERVICE_KEY: role === 'workers' ? '' : env.INTERNAL_SERVICE_KEY };
+}
+
+// Selected by the compiled process entrypoint before importing routes.
+export function initializeRuntime(role: Runtime) {
+  if (runtime && role !== runtime) throw new Error('Conflicting process roles');
+  runtimeEnvironment(role, process.env);
+  runtime = role;
+}
 
 export function parseEnv(customEnv?: Record<string, string | undefined>): Env {
   const source = customEnv || process.env;
@@ -270,5 +316,5 @@ export function parseEnv(customEnv?: Record<string, string | undefined>): Env {
 }
 
 export function getEnv(): Env {
-  return parseEnv();
+  return runtime ? runtimeEnvironment(runtime, process.env) : parseEnv();
 }

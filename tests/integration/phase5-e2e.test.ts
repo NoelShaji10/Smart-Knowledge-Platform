@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest';
 import request from 'supertest';
 import crypto from 'crypto';
 import { createApiApp } from '../../apps/api-server/src/app';
-import { runMigrations, getSystemDb, withSystemContext, getMigrationPgPool } from '@knowledge/database';
+import { runMigrations, getSystemDb, withSystemContext, getMigrationPgPool, sql } from '@knowledge/database';
 import { getRedisClient } from '@knowledge/redis';
 import {
   registerUser,
@@ -630,17 +630,33 @@ describe('Phase 5 Task 6: End-to-End Email Delivery & Invitation Verification Su
         .send({ email: inviteeEmail, role: 'viewer' });
       const invitationId = createRes.body.invitation.id;
 
-      // Force email_queued_at to 60 seconds ago in PostgreSQL
+      // Put only this fixture at the head of the queue on a reused test database.
       await withSystemContext(async (sysDb) => {
         await sysDb
           .updateTable('workspace_invitations')
           .set({
-            email_queued_at: new Date(Date.now() - 60000),
+            email_queued_at: sql<Date>`(
+              SELECT least(now(), min(email_queued_at)) - interval '1 minute'
+              FROM workspace_invitations WHERE email_delivery_status = 'queued'
+            )`,
             email_delivery_status: 'queued',
           })
           .where('id', '=', invitationId)
           .execute();
       });
+
+      // A revoked row older than the pending one must not consume a batch slot.
+      const revoked = await request(app)
+        .post(`/api/v1/workspaces/${workspaceId}/invitations`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ email: `obsolete_${Date.now()}@example.com`, role: 'viewer' });
+      await withSystemContext(db => db.updateTable('workspace_invitations')
+        .set({
+          status: 'revoked',
+          email_delivery_status: 'queued',
+          email_queued_at: sql<Date>`(SELECT min(email_queued_at) - interval '1 minute'
+            FROM workspace_invitations WHERE email_delivery_status = 'queued')`,
+        }).where('id', '=', revoked.body.invitation.id).execute());
 
       // Mock pg-boss to capture enqueued recovery job
       const mockBoss: any = {
@@ -649,10 +665,19 @@ describe('Phase 5 Task 6: End-to-End Email Delivery & Invitation Verification Su
 
       const reconcileResult = await reconcilePendingInvitationEmails(mockBoss, {
         staleThresholdMs: 30000,
+        batchSize: 1,
       });
-      expect(reconcileResult.discovered).toBeGreaterThanOrEqual(1);
-      expect(reconcileResult.enqueued).toBeGreaterThanOrEqual(1);
-      expect(mockBoss.send).toHaveBeenCalled();
+      expect(reconcileResult.discovered).toBe(1);
+      expect(reconcileResult.enqueued).toBe(1);
+      expect(mockBoss.send).toHaveBeenCalledTimes(1);
+      const recovered = mockBoss.send.mock.calls.filter(
+        ([, job]: [string, { invitationId: string }]) => job.invitationId === invitationId,
+      );
+      expect(recovered).toHaveLength(1);
+      expect(recovered[0][1]).toMatchObject({
+        workspaceId, encryptedToken: expect.objectContaining({ ciphertext: expect.any(String) }),
+      });
+      expect(recovered[0][1]).not.toHaveProperty('token');
     });
 
     it('prevents duplicate processing when an active unexpired worker claim exists', async () => {

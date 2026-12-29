@@ -11,6 +11,25 @@ import * as snapshots from '../snapshot-service';
 describe('W2 final disconnect', () => {
   const id = '11111111-1111-1111-1111-111111111112';
 
+  it('queues a bounded capture behind a slow save without starting a second writer', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const room = roomManager.installRoom(id, new roomManager.Y.Doc());
+    const active = new Promise<void>(() => {});
+    room.inFlightPersistence = active;
+    try {
+      for (let i = 0; i < 40; i++) {
+        room.doc.getText('default').insert(0, 'x');
+        await vi.advanceTimersByTimeAsync(100);
+      }
+      expect(room.queuedPersistenceSeq).toBe(room.docSeq);
+      expect(room.inFlightPersistence).toBe(active);
+      expect(room.lastPersistedSeq).toBeLessThan(room.docSeq);
+    } finally {
+      roomManager.clearAllRooms();
+      vi.useRealTimers();
+    }
+  });
+
   it('retains the dirty room through a MinIO outage and retries one final commit without another edit', async () => {
     vi.spyOn(database, 'withSystemContext').mockResolvedValue({ fencing_token: 0, content_text: '' });
     vi.spyOn(snapshots, 'loadRoomSnapshot').mockResolvedValue(false);

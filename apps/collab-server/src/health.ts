@@ -1,17 +1,8 @@
-import { checkRedisHealth } from '@knowledge/redis';
+import { ready } from '@knowledge/config';
 import { checkDatabaseHealth } from '@knowledge/database';
+import { checkRedisHealth } from '@knowledge/redis';
 import { checkStorageHealth } from '@knowledge/storage';
 
 export async function checkCollabServerHealth() {
-  const [redis, db, storage] = await Promise.all([
-    checkRedisHealth(),
-    checkDatabaseHealth(),
-    checkStorageHealth(),
-  ]);
-
-  const healthy = redis.healthy && db.healthy && storage.healthy;
-  return {
-    healthy,
-    components: { redis, db, storage },
-  };
+  return { healthy: await ready(checkRedisHealth, checkDatabaseHealth, checkStorageHealth) };
 }

@@ -16,7 +16,7 @@ function VerifyEmailContent() {
   const rawReturnUrl = searchParams.get('returnUrl');
   const safeReturnUrl = getSafeReturnUrl(rawReturnUrl);
 
-  const { user, refreshUser } = useAuth();
+  const { user, refreshUser, loading: authLoading } = useAuth();
 
   const [verifying, setVerifying] = useState<boolean>(Boolean(token));
   const [success, setSuccess] = useState<boolean>(false);
@@ -29,6 +29,8 @@ function VerifyEmailContent() {
   const [resendError, setResendError] = useState<string | null>(null);
 
   useEffect(() => {
+    // AuthProvider remounts its subtree when the account is resolved.
+    if (authLoading) return;
     if (!token || typeof token !== 'string' || token.trim() === '') {
       setVerifying(false);
       return;
@@ -75,7 +77,7 @@ function VerifyEmailContent() {
     return () => {
       isMounted = false;
     };
-  }, [token, refreshUser]);
+  }, [token, refreshUser, authLoading]);
 
   const handleResend = async (e: FormEvent) => {
     e.preventDefault();

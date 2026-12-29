@@ -151,7 +151,7 @@ export function ResendResultModal({
               {isEmailBound ? (
                 invitation.email_delivery_status === 'accepted_by_provider' ? (
                   <>
-                    <strong>Email sent:</strong> A new invitation email has been sent to{' '}
+                    <strong>Accepted by provider.</strong> Check the inbox for{' '}
                     <code>{invitation.invitee_email}</code>. The direct link is also available below if needed.
                   </>
                 ) : invitation.email_delivery_status === 'failed' ||

@@ -1,5 +1,5 @@
 import * as Y from 'yjs';
-import { sql } from 'kysely';
+
 import { ScopedDb } from '@knowledge/database';
 import { VersionTrigger } from '@knowledge/types';
 import { getEnv } from '@knowledge/config';
@@ -52,6 +52,7 @@ export async function createVersionCheckpoint(
         'x-internal-key': env.INTERNAL_SERVICE_KEY,
       },
       body: JSON.stringify({
+        session: scopedDb.session,
         workspaceId,
         userId,
         trigger,
@@ -61,26 +62,27 @@ export async function createVersionCheckpoint(
     });
 
     if (res.status === 201 || res.status === 200) {
-      const body = (await res.json()) as any;
+      const body = (await res.json()) as { version: Record<string, unknown> };
       return body.version;
     } else if (res.status === 401) {
       throw new AppError('Collab server authentication failed', 401);
     } else if (res.status === 404) {
       throw new AppError('Document not found', 404);
     } else if (res.status === 400) {
-      const errBody = (await res.json().catch(() => ({}))) as any;
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
       throw new AppError(errBody.error || 'Cannot create version checkpoint for an archived document', 400);
     } else if (res.status === 409) {
-      const errBody = (await res.json().catch(() => ({}))) as any;
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
       throw new AppError(errBody.error || 'Conflict: document state has changed', 409);
     } else {
-      const errBody = (await res.json().catch(() => ({}))) as any;
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
       throw new AppError(
         `Collab server checkpoint failed with status ${res.status}${errBody.error ? ': ' + errBody.error : ''}`,
         res.status >= 400 && res.status < 600 ? res.status : 500,
       );
     }
-  } catch (err: any) {
+  } catch (cause) {
+    const err = cause instanceof Error ? cause : new Error(String(cause));
     if (err instanceof AppError) {
       throw err;
     }
@@ -266,6 +268,7 @@ export async function restoreVersion(
           'x-internal-key': env.INTERNAL_SERVICE_KEY,
         },
         body: JSON.stringify({
+          session: scopedDb.session,
           workspaceId,
           versionNumber,
           userId,
@@ -278,7 +281,7 @@ export async function restoreVersion(
     }
 
     if (res.status === 200) {
-      const body = (await res.json()) as any;
+      const body = (await res.json()) as { document: Record<string, unknown>; newVersion: Record<string, unknown> };
       // The epoch belongs to the private replication protocol.
       if (body.document) delete body.document.restore_epoch;
       return {
@@ -294,10 +297,11 @@ export async function restoreVersion(
     } else if (res.status === 404) {
       throw new Error('Document or version not found');
     } else {
-      const errBody = (await res.json().catch(() => ({}))) as any;
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
       throw new Error(errBody.error || `Collab server error: ${res.statusText}`);
     }
-  } catch (err: any) {
+  } catch (cause) {
+    const err = cause instanceof Error ? cause : new Error(String(cause));
     if (err instanceof AppError) throw err;
     if (err.name === 'AbortError') {
       throw new Error('Collab server timed out during version restore');

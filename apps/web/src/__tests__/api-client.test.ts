@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   api,
-  ApiError,
+
   setAccessToken,
   getAccessToken,
   refreshAccessTokenSingleFlight,

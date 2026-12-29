@@ -47,6 +47,40 @@ beforeAll(async () => {
   });
 }, 20000);
 
+describe('restore epoch authority', () => {
+  for (const [i, role] of roles.entries()) {
+    it(role + ' cannot seed a nonzero epoch', async () => {
+      const insert = (restore_epoch: number) => createScopedDb(users[i].id).execute(db =>
+        db.insertInto('documents').values({
+          workspace_id: ws, created_by: users[i].id, title: 'Epoch test',
+          parent_id: null, snapshot_key: null, content_text: '', restore_epoch,
+        }).executeTakeFirstOrThrow());
+      if (i < 3) await insert(0);
+      else await expect(insert(0)).rejects.toMatchObject({ code: '42501' });
+      await expect(insert(1)).rejects.toMatchObject({ code: '42501' });
+    });
+
+    it(role + ' cannot change an existing epoch', async () => {
+      const id = randomUUID();
+      await withSystemContext(db => db.insertInto('documents').values({
+        id, workspace_id: ws, created_by: users[2].id, title: 'Epoch test',
+        parent_id: null, snapshot_key: null, content_text: '',
+      }).execute());
+      const scoped = createScopedDb(users[i].id);
+      const update = scoped.execute(db => db.updateTable('documents').set({ restore_epoch: 7 })
+        .where('id', '=', id).executeTakeFirst());
+      if (i < 3) await expect(update).rejects.toMatchObject({ code: '42501' });
+      else expect((await update).numUpdatedRows).toBe(0n);
+      const edited = await scoped.execute(db => db.updateTable('documents').set({ title: 'protected-title' })
+        .where('id', '=', id).executeTakeFirst());
+      expect(edited.numUpdatedRows).toBe(i < 3 ? 1n : 0n);
+      const row = await withSystemContext(db => db.selectFrom('documents').select('restore_epoch')
+        .where('id', '=', id).executeTakeFirstOrThrow());
+      expect(row.restore_epoch).toBe(0);
+    });
+  }
+});
+
 describe('W6a runtime and REST authority', () => {
   for (const [i, role] of roles.entries()) {
     for (const [j, override] of overrides.entries()) {

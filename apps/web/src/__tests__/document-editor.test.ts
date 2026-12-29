@@ -103,6 +103,23 @@ describe('Document API Integration & Auto-Save Capabilities', () => {
     );
   });
 
+  it.each(['restore', 'checkpoint'])('reuses an ambiguous %s intent and renews it after success', async action => {
+    const keys: Array<string | null> = [];
+    global.fetch = vi.fn(async (_url, options) => {
+      keys.push(new Headers(options?.headers).get('Idempotency-Key'));
+      if (keys.length === 1) throw new Error('lost response');
+      return new Response('{}');
+    });
+    const invoke = () => action === 'restore'
+      ? api.restoreVersion('workspace', 'document', 1) : api.createVersion('workspace', 'document');
+    await expect(invoke()).rejects.toThrow();
+    await invoke();
+    await invoke();
+    expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(keys[1]).toBe(keys[0]);
+    expect(keys[2]).not.toBe(keys[1]);
+  });
+
   it('calls version restore endpoint', async () => {
     global.fetch = vi.fn().mockResolvedValue({
       ok: true,
@@ -173,7 +190,7 @@ describe('Document API Integration & Auto-Save Capabilities', () => {
     });
 
     it('updates save state to saved when save succeeds without intervening edits', () => {
-      let editRev = 1;
+      const editRev = 1;
       const saveRev = 1;
       let saveState = 'saving';
       let hasUnsavedChanges = true;

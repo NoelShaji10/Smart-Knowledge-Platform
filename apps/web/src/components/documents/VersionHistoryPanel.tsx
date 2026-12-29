@@ -44,6 +44,7 @@ export function VersionHistoryPanel({
   const [previewVersion, setPreviewVersion] = useState<DocumentVersion | null>(null);
   const [confirmRestoreTarget, setConfirmRestoreTarget] = useState<number | null>(null);
   const [restoring, setRestoring] = useState(false);
+  const [uncertainVersion, setUncertainVersion] = useState<number | null>(null);
 
   const fetchVersions = useCallback(async () => {
     setLoading(true);
@@ -67,24 +68,33 @@ export function VersionHistoryPanel({
   }, [fetchVersions]);
 
   const handleRestoreVersion = async (versionNumber: number) => {
-    if (restoring) return;
+    if (restoring || !canEdit) return;
     setRestoring(true);
     try {
       const res = await api.restoreVersion(workspaceId, documentId, versionNumber);
+      setUncertainVersion(null);
       onVersionRestored(res.document);
       showToast(`Restored version v${versionNumber} as new version checkpoint`, 'success');
       setPreviewVersion(null);
       setConfirmRestoreTarget(null);
       await fetchVersions();
     } catch (err) {
-      if (err instanceof ApiError) {
-        if (err.status === 403) {
-          showToast('Access denied: You do not have permission to restore versions', 'error');
-        } else {
-          showToast(err.message || 'Failed to restore version', 'error');
-        }
+      if (!(err instanceof ApiError) || !err.status || err.status === 408 || err.status >= 500) {
+        setUncertainVersion(versionNumber);
       } else {
-        showToast('Failed to restore version', 'error');
+        setUncertainVersion(null);
+        if (err.status === 403) {
+          setConfirmRestoreTarget(null);
+          setPreviewVersion(null);
+          setVersions([]);
+          showToast('Access denied: You do not have permission to restore versions', 'error');
+        } else if (err.status === 429) {
+          showToast('Too many requests. Wait before retrying.', 'error');
+        } else if (err.status === 409) {
+          showToast('Document changed. Check the latest version before restoring.', 'error');
+        } else {
+          showToast('Failed to restore version', 'error');
+        }
       }
     } finally {
       setRestoring(false);
@@ -327,7 +337,10 @@ export function VersionHistoryPanel({
                 <Button
                   variant="primary"
                   size="sm"
-                  onClick={() => handleRestoreVersion(previewVersion.version_number)}
+                  onClick={() => {
+                    setConfirmRestoreTarget(previewVersion.version_number);
+                    setPreviewVersion(null);
+                  }}
                   loading={restoring}
                 >
                   Restore This Version
@@ -346,8 +359,12 @@ export function VersionHistoryPanel({
               Restore Document to v{confirmRestoreTarget}?
             </h3>
             <p className={styles.confirmBody}>
-              Restoring this version will apply the snapshot content to your document and record a new checkpoint in version history. Your current state is safe and not deleted.
+              Restoring v{confirmRestoreTarget} replaces the current document and creates a new checkpoint.
+              Everyone will reconnect. Unconfirmed edits may be lost. Wait for saves to finish before restoring.
             </p>
+            {uncertainVersion === confirmRestoreTarget && (
+              <p role="alert">Restore outcome unknown. Check history or confirm again in this tab to retry the same request.</p>
+            )}
             <div className={styles.confirmActions}>
               <Button variant="secondary" size="sm" onClick={() => setConfirmRestoreTarget(null)}>
                 Cancel

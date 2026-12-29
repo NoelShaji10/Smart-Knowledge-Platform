@@ -1,4 +1,5 @@
 import { recoveryCandidates } from '@knowledge/storage';
+import { sessionScope } from './fixtures/session';
 import { createServer } from 'node:net';
 import { fork, type ChildProcess } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -149,7 +150,7 @@ async function control(node: number, command: string) {
 async function command(id: string, action: string, body: object, target = 'two') {
   return fetch(peers[target] + '/internal/documents/' + id + '/' + action, {
     method:'POST', headers: { 'x-internal-key': getEnv().INTERNAL_SERVICE_KEY, 'Content-Type':'application/json' },
-    body: JSON.stringify(body),
+    body: JSON.stringify({ ...body, session: sessionScope(users[0].token).session }),
   });
 }
 

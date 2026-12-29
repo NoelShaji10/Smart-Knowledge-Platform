@@ -8,7 +8,7 @@ import { Button } from '@/components/ui';
 
 export default function Home() {
   const router = useRouter();
-  const { user, loading: authLoading, isNetworkError, error, clearError } = useAuth();
+  const { user, loading: authLoading, isNetworkError, error } = useAuth();
   const { refreshWorkspaces } = useWorkspace();
 
   useEffect(() => {

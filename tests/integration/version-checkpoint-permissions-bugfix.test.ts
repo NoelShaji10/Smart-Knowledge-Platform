@@ -1,7 +1,10 @@
 import * as authority from '../../apps/collab-server/src/version-authority';
+import { sessionScope } from './fixtures/session';
 import { getEnv } from '@knowledge/config';
 import * as storage from '@knowledge/storage';
-import { getOrCreateRoom, Y } from '../../apps/collab-server/src/room-manager';
+import { createDocumentCheckpoint, getOrCreateRoom, restoreDocument, Y } from '../../apps/collab-server/src/room-manager';
+import { randomUUID } from 'node:crypto';
+import { sql } from '@knowledge/database';
 import { liveEdit } from './fixtures/live-edit';
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import http from 'http';
@@ -269,7 +272,7 @@ describe('Regression Suite: Document Version Checkpoints and Workspace Member Do
     it('handles concurrent checkpoint submissions with monotonic ordering without corruption', async () => {
       if (!isDbConnected) return;
 
-      const scopedEditor = createScopedDb(editorId);
+      const scopedEditor = sessionScope(editorToken);
       const doc = await createDocument(scopedEditor, {
         workspaceId: workspaceAId,
         title: 'Concurrent Checkpoint Doc',
@@ -292,7 +295,7 @@ describe('Regression Suite: Document Version Checkpoints and Workspace Member Do
     it('maintains strict distinction between recovery snapshots and user-visible version history', async () => {
       if (!isDbConnected) return;
 
-      const scopedOwner = createScopedDb(ownerId);
+      const scopedOwner = sessionScope(ownerToken);
       const doc = await createDocument(scopedOwner, {
         workspaceId: workspaceAId,
         title: 'Snapshot vs Version Doc',
@@ -480,6 +483,98 @@ describe('Regression Suite: Document Version Checkpoints and Workspace Member Do
   });
 
   describe('W4b internal actor authorization', () => {
+    for (const action of ['checkpoint', 'restore']) {
+      it(action + ' rejects a revocation committed after upload but before publication', async () => {
+        const ws = workspaceAId;
+        const { id } = await createDocument(createScopedDb(ownerId), {
+          workspaceId: ws, createdBy: ownerId, title: 'Staging', contentText: 'current',
+        });
+        await withSystemContext(db => db.insertInto('document_versions').values({
+          document_id: id, version_number: 1, created_by: ownerId, trigger: 'manual',
+          title: 'Original', content_text: 'original', snapshot_key: null,
+        }).execute());
+        const snapshot = () => withSystemContext(async db => ({
+          head: await db.selectFrom('documents').select(['snapshot_key', 'snapshot_version', 'restore_epoch',
+            'recovery_generation', 'content_text']).where('id', '=', id).executeTakeFirstOrThrow(),
+          versions: await db.selectFrom('document_versions').select('id').where('document_id', '=', id).execute(),
+          events: await db.selectFrom('audit_events').select('id').where('resource_id', '=', id).execute(),
+        }));
+        const before = await snapshot();
+        const save = storage.saveRecoverySnapshot;
+        const spy = vi.spyOn(storage, 'saveRecoverySnapshot').mockImplementationOnce(async (...args) => {
+          const key = await save(...args);
+          await withSystemContext(db => db.insertInto('document_permissions')
+            .values({ document_id: id, user_id: editorId, role: 'none', granted_by: ownerId }).execute());
+          return key;
+        });
+        const authorize: authority.VersionGuard = db => authority.assertVersionActor(editorId, ws, id, db);
+        try {
+          await expect(action === 'restore'
+            ? restoreDocument(id, 1, editorId, { workspaceId: ws, authorize })
+            : createDocumentCheckpoint(id, ws, editorId, 'manual', { authorize }))
+            .rejects.toBeInstanceOf(authority.VersionDenied);
+          expect(spy).toHaveBeenCalledTimes(1);
+          expect(await snapshot()).toEqual(before);
+        } finally {
+          spy.mockRestore();
+        }
+      });
+
+      for (const change of ['remove', 'downgrade', 'override', 'archive']) {
+        it(action + ' orders publication and replay against ' + change, async () => {
+          const ws = (await withSystemContext(db => createWorkspace(db, ownerId, 'Ordering'))).id;
+          await addWorkspaceMember(createScopedDb(ownerId), ws, editorEmail, 'editor');
+          const doc = await createDocument(createScopedDb(ownerId), {
+            workspaceId: ws, createdBy: ownerId, title: 'Ordering', contentText: 'current',
+          });
+          const id = doc.id;
+          await withSystemContext(db => db.insertInto('document_versions').values({
+            document_id: id, version_number: 1, created_by: ownerId, trigger: 'manual',
+            title: 'Original', content_text: 'original', snapshot_key: null,
+          }).execute());
+          const revoke = () => withSystemContext(async db => {
+            // A separate connection must be unable to commit before the publisher.
+            await sql`SET LOCAL lock_timeout = '150ms'`.execute(db);
+            if (change === 'remove') await db.deleteFrom('workspace_members')
+              .where('workspace_id', '=', ws).where('user_id', '=', editorId).execute();
+            if (change === 'downgrade') await db.updateTable('workspace_members').set({ role: 'viewer' })
+              .where('workspace_id', '=', ws).where('user_id', '=', editorId).execute();
+            if (change === 'override') await db.insertInto('document_permissions')
+              .values({ document_id: id, user_id: editorId, role: 'none', granted_by: ownerId }).execute();
+            if (change === 'archive') await db.updateTable('documents')
+              .set({ is_archived: true }).where('id', '=', id).execute();
+          });
+          let checks = 0;
+          const authorize: authority.VersionGuard = async db => {
+            await authority.assertVersionActor(editorId, ws, id, db);
+            if (db) {
+              checks++;
+              await expect(revoke()).rejects.toMatchObject({ code: '55P03' });
+            }
+          };
+          const operationId = randomUUID();
+          const run = () => action === 'restore'
+            ? restoreDocument(id, 1, editorId, { workspaceId: ws, operationId, authorize })
+            : createDocumentCheckpoint(id, ws, editorId, 'manual', { operationId, authorize });
+          const state = () => withSystemContext(async db => ({
+            head: await db.selectFrom('documents').select(['snapshot_key', 'snapshot_version', 'restore_epoch'])
+              .where('id', '=', id).executeTakeFirstOrThrow(),
+            events: await db.selectFrom('audit_events').select(['actor_id', 'action'])
+              .where('resource_id', '=', id).where('action', 'like', 'document.version.%').execute(),
+          }));
+          await run();
+          const published = await state();
+          expect(published.events).toEqual([{ actor_id: editorId, action: action === 'restore'
+            ? 'document.version.restored' : 'document.version.created' }]);
+          await run();
+          expect(checks).toBe(2);
+          await revoke();
+          await expect(run()).rejects.toBeInstanceOf(authority.VersionDenied);
+          expect(await state()).toEqual(published);
+        });
+      }
+    }
+
     it.each([
       ['checkpoint', 'API'], ['restore', 'API'], ['checkpoint', 'private'], ['restore', 'private'],
     ])('rejects %s after revocation following %s preflight', async (action, phase) => {

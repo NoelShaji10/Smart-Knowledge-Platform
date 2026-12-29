@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { runMigrations, getSystemDb, createScopedDb, withSystemContext } from '@knowledge/database';
 import { registerUser } from '@knowledge/auth';
+import { sql } from '@knowledge/database';
+import { startPgBoss, stopPgBoss, QUEUE_SEND_INVITATION_EMAIL } from '@knowledge/jobs';
 import { createWorkspace } from '../../apps/api-server/src/lib/workspace-service';
 import {
   createInvitation,
@@ -92,6 +94,30 @@ describe('Workspace Invitations Service & Security Integration Tests', () => {
     const otherWs = await createWorkspace(db, owner.id, 'Other Isolated Workspace');
     otherWorkspaceId = otherWs.id;
   });
+
+  it('persists one encrypted invitation job before consumers start and across producer restart', async () => {
+    await startPgBoss('producer');
+    try {
+      const { invitation, rawToken } = await createInvitation(createScopedDb(owner.id), {
+        workspaceId, inviterId: owner.id, role: 'viewer', email: `producer_${Date.now()}@example.com`,
+      });
+      const inspect = () => sql<{ id: string; data: { invitationId: string } }>`
+        SELECT id, data FROM pgboss.job WHERE name = ${QUEUE_SEND_INVITATION_EMAIL}
+        AND singletonkey = ${invitation.id} AND state = 'created'`.execute(getSystemDb());
+      const first = await inspect();
+      expect(first.rows).toHaveLength(1);
+      expect(first.rows[0].data).toMatchObject({ invitationId: invitation.id,
+        encryptedToken: expect.objectContaining({ ciphertext: expect.any(String) }) });
+      expect(JSON.stringify(first.rows).includes(rawToken)).toBe(false);
+      await stopPgBoss();
+      const restarted = await startPgBoss('producer');
+      expect(await restarted.send(QUEUE_SEND_INVITATION_EMAIL, first.rows[0].data,
+        { singletonKey: invitation.id })).toBeNull();
+      expect((await inspect()).rows).toEqual(first.rows);
+    } finally {
+      await stopPgBoss();
+    }
+  }, 15000);
 
   describe('1. Creation and Authorization Controls', () => {
     it('allows Workspace Owner to create Admin, Editor, and Viewer invitations', async () => {

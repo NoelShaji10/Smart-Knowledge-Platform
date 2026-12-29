@@ -2,6 +2,7 @@ import { authorizeRead, cacheConfirmed, canReadOffline, invalidate, readConfirme
 import { it, expect, vi, afterEach } from 'vitest';
 import * as Y from 'yjs';
 import * as decoding from 'lib0/decoding';
+import { createHash } from 'node:crypto';
 import { CollabProvider } from '../lib/collab-provider';
 import { api, registerEditSession, setAccessToken } from '../lib/api';
 
@@ -19,17 +20,57 @@ class Socket {
 const token = (sub: string) => 'x.' + btoa(JSON.stringify({ sub, exp: Date.now()/1000 + 600 })) + '.x';
 afterEach(() => { setAccessToken(null); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 async function open(provider: CollabProvider) {
-  await vi.waitFor(() => expect((provider as any).ws).toBeTruthy());
-  const socket = (provider as any).ws as Socket;
+  await vi.waitFor(() => expect(provider['ws']).toBeTruthy());
+  const socket = provider['ws'] as unknown as Socket;
   socket.onopen!();
   return socket;
 }
-function setup() {
+function setup(onConfirmed?: (bytes: Uint8Array) => void) {
   vi.stubGlobal('WebSocket',Socket);
   vi.spyOn(api,'requestWsTicket').mockResolvedValue({ticket:'test'});
   const doc = new Y.Doc();
-  return new CollabProvider({workspaceId:'ws',documentId:'doc',doc});
+  return new CollabProvider({workspaceId:'ws',documentId:'doc',doc,onConfirmed});
 }
+
+it('never caches a live SyncStep2 alone, including a late viewer during a blocked save', async () => {
+  const confirmed = vi.fn();
+  const provider = setup(confirmed);
+  const live = new Y.Doc();
+  try {
+    live.getText('body').insert(0, 'not yet committed');
+    const bytes = Y.encodeStateAsUpdate(live);
+    const socket = await open(provider);
+    socket.receive(2, 1, 1);
+    socket.receive(0, 1, bytes.length, ...Array.from(bytes));
+    expect(provider.doc.getText('body').toString()).toBe('not yet committed');
+    expect(confirmed).not.toHaveBeenCalled();
+  } finally { provider.destroy(); live.destroy(); }
+});
+
+it('retains only proven bytes across a remote edit, delayed ACK and reordered proof', async () => {
+  const confirmed = vi.fn();
+  const provider = setup(confirmed);
+  const remote = new Y.Doc();
+  const digest = (bytes: Uint8Array) => Array.from(createHash('sha256').update(bytes).digest());
+  try {
+    const socket = await open(provider);
+    remote.getText('body').insert(0, 'saved');
+    const saved = Y.encodeStateAsUpdate(remote);
+    socket.receive(0, 1, saved.length, ...Array.from(saved));
+    socket.receive(2, 0, 1, 0, 1, 32, ...digest(saved));
+    await vi.waitFor(() => expect(confirmed).toHaveBeenCalledWith(saved));
+    confirmed.mockClear();
+    remote.getText('body').delete(0, 1);
+    const next = Y.encodeStateAsUpdate(remote);
+    socket.receive(0, 2, next.length, ...Array.from(next));
+    socket.receive(2, 0, 1, 0, 1, 32, ...digest(saved));
+    socket.receive(2, 0, 1, 0, 1);
+    socket.receive(2, 0, 2, 0, 2, 32, ...digest(next));
+    socket.receive(2, 0, 1, 0, 1, 32, ...digest(saved));
+    await vi.waitFor(() => expect(confirmed).toHaveBeenCalledWith(next));
+    expect(confirmed).toHaveBeenCalledTimes(1);
+  } finally { provider.destroy(); remote.destroy(); }
+});
 
 it('cannot carry edit proof into another account', async () => {
   setAccessToken(token('a'));

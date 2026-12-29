@@ -17,7 +17,7 @@ let authTimer: ReturnType<typeof setTimeout> | undefined;
 let expired: (() => void) | undefined;
 
 export function readKey({ account, workspace, document }: Scope) {
-  return 'read:v1:' + [account, workspace, document].filter((part): part is string => !!part).map(encodeURIComponent).join(':');
+  return 'read:v2:' + [account, workspace, document].filter((part): part is string => !!part).map(encodeURIComponent).join(':');
 }
 
 export function onInvalidate(fn: (scope: Scope) => void) {
@@ -108,7 +108,7 @@ export function setReadSession(token: string | null, onExpired: () => void) {
     } catch { /* storage unavailable */ }
     authTimer = setTimeout(expire, Math.max(0, next.expires - Date.now()));
     for (const key of keys()) {
-      if (key.startsWith('read:v1:') && !key.startsWith(readKey(next) + ':')) remove(key);
+      if (key.startsWith('read:v1:') || (key.startsWith('read:v2:') && !key.startsWith(readKey(next) + ':'))) remove(key);
     }
   }
 }
@@ -176,8 +176,10 @@ async function store(scope: ReadScope, grant: Grant, bytes?: Uint8Array) {
     persistence = new IndexeddbPersistence(key, detached);
     await persistence.whenSynced;
     if (grant !== valid(scope) || marked(key) !== 'present') return;
-    if (bytes) await persistence.set('confirmed', bytes.slice().buffer);
-    else {
+    if (bytes) {
+      if (bytes !== grant.bytes) return;
+      await persistence.set('confirmed', bytes.slice().buffer);
+    } else {
       const saved = await persistence.get('confirmed');
       if (grant === valid(scope) && saved instanceof ArrayBuffer) return new Uint8Array(saved);
     }
@@ -212,7 +214,7 @@ if (typeof window !== 'undefined') {
   for (const key of keys()) if (marked(key) === 'deleting') remove(key);
   if (typeof indexedDB !== 'undefined' && indexedDB.databases) {
     void indexedDB.databases().then(dbs => {
-      for (const { name } of dbs) if (name?.startsWith('doc:')) remove(name);
+      for (const { name } of dbs) if (name?.startsWith('doc:') || name?.startsWith('read:v1:')) remove(name);
     }).catch(() => undefined);
   }
   window.addEventListener('storage', event => {

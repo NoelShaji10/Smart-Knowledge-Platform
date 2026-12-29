@@ -1,3 +1,4 @@
+import { signalSnapshot } from '@knowledge/config';
 import { getS3Client } from '@knowledge/storage';
 import { started } from '../../../apps/collab-server/src/index';
 import { getOrCreateRoom } from '../../../apps/collab-server/src/room-manager';
@@ -40,6 +41,7 @@ async function exerciseDrain() {
   }
   const request = await fetch(privateBase + path, { method: 'POST' });
   if (request.status !== 503) throw new Error('Drain accepted mutation');
+  if (!signalSnapshot().saveRetry || !signalSnapshot().publishFailed) throw Error('Missing blocked save signals');
   console.log('BLOCKED_DRAIN_VERIFIED');
   blocked = false;
 }

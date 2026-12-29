@@ -1,4 +1,8 @@
-import { getEnv } from '@knowledge/config';
+import './runtime';
+import { samplePool } from '@knowledge/database';
+import { sampleRooms } from './room-manager';
+import { getEnv, observe, reportSignals } from '@knowledge/config';
+import { startPgBoss, stopPgBoss } from '@knowledge/jobs';
 import { ensureBucketsExist } from '@knowledge/storage';
 import { createCollabServer } from './server';
 
@@ -10,22 +14,29 @@ async function main() {
   try {
     await ensureBucketsExist();
     console.log('[collab-server] Required storage buckets verified');
-  } catch (err) {
-    console.error('[collab-server] Fatal: Failed to initialize storage buckets:', err);
+  } catch {
+    console.error('[collab-server] Fatal: Failed to initialize storage buckets');
     process.exit(1);
   }
 
-  const { server, internalServer, drain } = createCollabServer();
+  await startPgBoss('producer');
+  const { server, internalServer, drain, wss } = createCollabServer();
+  const finish = reportSignals('collab', () => {
+    samplePool();
+    sampleRooms();
+    observe('openSockets', wss.clients.size);
+  });
   let stopping = false;
   function stop() {
     if (stopping) return;
     stopping = true;
     console.log('[collab-server] Draining pending snapshots');
-    void drain().then(() => {
+    void drain().then(stopPgBoss).then(() => {
+      finish();
       console.log('[collab-server] Drain complete');
       process.exit(0);
-    }).catch(error => {
-      console.error('[collab-server] Drain failed, retaining process', error);
+    }).catch(() => {
+      console.error('[collab-server] Drain failed, retaining process');
     });
   }
   process.on('SIGTERM', stop);
@@ -50,7 +61,7 @@ async function main() {
   return { server, internalServer };
 }
 
-export const started = main().catch((err) => {
-  console.error('[collab-server] Unhandled startup error:', err);
+export const started = main().catch(() => {
+  console.error('[collab-server] Unhandled startup error');
   process.exit(1);
 });

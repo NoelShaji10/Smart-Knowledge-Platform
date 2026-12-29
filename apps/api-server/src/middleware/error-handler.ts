@@ -40,11 +40,12 @@ export function sanitizeUrl(url: string): string {
 }
 
 export function errorHandler(
-  err: any,
+  err: Error & { status?: number; statusCode?: number; code?: string; details?: unknown; errors?: unknown; issues?: unknown },
   req: Request,
   res: Response,
   _next: NextFunction,
 ): void {
+  void _next; // Express identifies error middleware by its four arguments.
   // 1. Zod schema validation error -> 400 Bad Request
   if (err instanceof ZodError || err?.name === 'ZodError') {
     const details = err.errors || err.issues;
@@ -60,7 +61,7 @@ export function errorHandler(
   if (
     err instanceof SyntaxError &&
     'status' in err &&
-    (err as any).status === 400 &&
+    err.status === 400 &&
     'body' in err
   ) {
     res.status(400).json({
@@ -99,23 +100,16 @@ export function errorHandler(
   // 5. Server error (5xx or unhandled error)
   // Security invariant: never expose raw SQL, stack traces, schema details to client.
   const rawUrl = req.originalUrl || req.url || '';
-  const sanitizedUrl = sanitizeUrl(rawUrl);
-  const routeTemplate = req.route?.path ? `${req.baseUrl || ''}${req.route.path}` : undefined;
-  const requestId =
-    (req as any).id ||
-    (typeof req.headers['x-request-id'] === 'string' ? req.headers['x-request-id'] : undefined);
-
+  const invitation = sanitizeUrl(rawUrl.split(/[?#]/)[0]);
+  const sanitizedUrl = /^\/api\/v1\/invitations\/\[REDACTED\](?:\/accept)?$/i.test(invitation)
+    ? invitation : '[route]';
   const serverStatus = status && status >= 500 ? status : 500;
   const safeMessage =
     serverStatus === 503 ? 'Service unavailable' : 'Internal server error';
 
-  logger.error(`API Error ${req.method} ${sanitizedUrl}`, err, {
+  logger.error(`API Error ${req.method} ${sanitizedUrl}`, undefined, {
     method: req.method,
     url: sanitizedUrl,
-    route: routeTemplate,
-    requestId,
-    errorName: err?.name,
-    errorCode: err?.code,
     status: serverStatus,
   });
 

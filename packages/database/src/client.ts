@@ -1,6 +1,6 @@
 import { Kysely, PostgresDialect, sql } from 'kysely';
 import pg from 'pg';
-import { getEnv } from '@knowledge/config';
+import { getEnv, observe } from '@knowledge/config';
 import { Database } from './types';
 
 const { Pool } = pg;
@@ -21,6 +21,13 @@ export function getPgPool(): pg.Pool {
     });
   }
   return poolInstance;
+}
+
+export function samplePool() {
+  if (!poolInstance) return;
+  observe('poolBusy', poolInstance.totalCount - poolInstance.idleCount);
+  observe('poolIdle', poolInstance.idleCount);
+  observe('poolWaiting', poolInstance.waitingCount);
 }
 
 export function getMigrationPgPool(): pg.Pool {
@@ -57,7 +64,9 @@ export async function withUserContext<T>(
   fn: (db: Kysely<Database>) => Promise<T>,
 ): Promise<T> {
   const db = getDb();
+  const start = performance.now();
   return db.transaction().execute(async (trx) => {
+    observe('transactionStartMs', performance.now() - start);
     await sql`SELECT set_config('app.is_system', 'false', true), set_config('app.current_user_id', ${userId}, true)`.execute(trx);
     return fn(trx);
   });
@@ -70,7 +79,9 @@ export async function withSystemContext<T>(
   // Join an explicit parent transaction without elevating or replacing its context.
   if (existing?.isTransaction) return fn(existing);
   const db = getSystemDb();
+  const start = performance.now();
   return db.transaction().execute(async (trx) => {
+    observe('transactionStartMs', performance.now() - start);
     await sql`SELECT set_config('app.is_system', 'true', true)`.execute(trx);
     return fn(trx);
   });

@@ -9,13 +9,17 @@ on:
 jobs:
   validate:
     name: Build, Lint & Test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     env:
       CI: true
-      DATABASE_URL: postgres://knowledge_app:knowledge_app@localhost:5433/knowledge
-      MIGRATION_DATABASE_URL: postgres://app:app@localhost:5433/knowledge
-      REDIS_URL: redis://localhost:6379
+      DATABASE_URL: postgres://knowledge_app:knowledge_app@localhost:5433/knowledge_test
+      MIGRATION_DATABASE_URL: postgres://app:app@localhost:5433/knowledge_test
+      REDIS_URL: redis://localhost:6379/1
+      NODE_ENV: test
+      EMAIL_PROVIDER: mock
+      REQUIRE_DB: "1"
+      NEXT_TELEMETRY_DISABLED: "1"
 
     steps:
       - name: Checkout repository
@@ -29,7 +33,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 22.18.0
           cache: 'pnpm'
 
       - name: Install dependencies
@@ -38,8 +42,14 @@ jobs:
       - name: Spin up Docker Compose infrastructure
         run: docker compose up -d --wait postgres redis minio
 
-      - name: Run database migrations
-        run: pnpm db:migrate
+      - name: Prepare isolated database and verify shell scripts
+        run: |
+          docker compose exec -T postgres createdb -U app knowledge_test
+          for file in scripts/*.sh; do bash -n "$file"; done
+          pnpm lint
+          NODE_ENV=production pnpm build --force
+          bash scripts/dev-setup.sh
+          pnpm --filter @knowledge/storage exec node -e "require('./dist').ensureBucketsExist().catch(() => process.exit(1))"
 
       - name: Verify runtime database role availability
         run: |
@@ -52,7 +62,7 @@ jobs:
             const pool = new Pool({ connectionString: process.env.DATABASE_URL });
             pool.query('SELECT current_user, session_user;')
               .then(r => {
-                console.log('Connected as runtime role:', r.rows[0].current_user);
+                if (r.rows[0].current_user !== 'knowledge_app') throw Error('Wrong runtime role');
                 return pool.end();
               })
               .catch(e => {
@@ -62,7 +72,7 @@ jobs:
           "
 
       - name: Typecheck monorepo
-        run: pnpm typecheck
+        run: pnpm typecheck --force
 
       - name: Run unit and integration tests
         run: pnpm test
@@ -70,11 +80,13 @@ jobs:
       - name: Run security invariant tests
         run: pnpm test:security
 
-      - name: Spin up remaining infrastructure
-        run: docker compose up -d
+      - name: Run compiled UI and two-tab browser regressions
+        run: |
+          node scripts/browser-ui.cjs
+          cli=$(node -e "const p=require('path'); console.log(p.join(p.dirname(require.resolve('vite-node/package.json',{paths:[p.dirname(require.resolve('vitest'))]})),'vite-node.mjs'))")
+          node "$cli" --config vitest.config.ts tests/integration/fixtures/offline-browser.ts
 
-      - name: Run dev setup script
-        run: ./scripts/dev-setup.sh
-
-      - name: Run health check script
-        run: ./scripts/health-check.sh
+      - name: Build and exercise application images
+        run: |
+          bash scripts/build-images.sh
+          node scripts/smoke-images.cjs

@@ -1,10 +1,24 @@
+import { observe } from '@knowledge/config';
 import crypto from 'crypto';
-import { Kysely } from 'kysely';
-import { Database, ScopedDb, withSystemContext } from '@knowledge/database';
+
+import { ScopedDb, withSystemContext } from '@knowledge/database';
 import { WorkspaceRole, InvitationRole, InvitationStatus, EmailDeliveryStatus } from '@knowledge/types';
 import { encryptInvitationToken, buildInvitationAad } from '@knowledge/email';
-import { getPgBoss, enqueueInvitationEmailJob } from '@knowledge/jobs';
+import { logger } from '@knowledge/config';
+import { getPgBoss, type SendInvitationEmailJobPayload, enqueueInvitationEmailJob } from '@knowledge/jobs';
 import { emitAuditEvent } from './audit';
+
+// PostgreSQL already holds the encrypted invitation. A missing job ID means
+// reconciliation must check again, even if pg-boss suppressed a duplicate.
+async function queueCommittedInvitation(payload: SendInvitationEmailJobPayload) {
+  try {
+    if (await enqueueInvitationEmailJob(getPgBoss(), payload)) return;
+  } catch {
+    // Avoid logging transport errors containing query arguments.
+  }
+  observe('queueUnconfirmed');
+  logger.warn('Invitation remains queued for reconciliation', { invitationId: payload.invitationId });
+}
 
 // ---------------------------------------------------------------------------
 // Error Hierarchy
@@ -272,7 +286,7 @@ export async function createInvitation(
     const expiresAt = new Date(Date.now() + expiryDays * 24 * 60 * 60 * 1000);
     const invitationId = crypto.randomUUID();
 
-    let encryptedTokenPayload: any = null;
+    let encryptedTokenPayload: ReturnType<typeof encryptInvitationToken> | null = null;
     if (normalizedEmail) {
       const aad = buildInvitationAad(invitationId);
       encryptedTokenPayload = encryptInvitationToken(rawToken, undefined, {
@@ -370,34 +384,12 @@ export async function createInvitation(
 
   // 9. Post-commit enqueue: Enqueue pg-boss delivery job AFTER transaction commits to prevent worker visibility race (AUD-T3-02)
   if (normalizedEmail && result.encryptedTokenPayload) {
-    try {
-      const boss = getPgBoss();
-      await enqueueInvitationEmailJob(boss, {
-        invitationId: result.invitation.id,
-        workspaceId,
-        encryptedToken: result.encryptedTokenPayload,
-        keyId: result.encryptedTokenPayload.keyId,
-      });
-    } catch (enqueueErr: any) {
-      // In the rare event of enqueue failure after commit, record failure state in DB and fail closed
-      await withSystemContext(async (sysDb) => {
-        await sysDb
-          .updateTable('workspace_invitations')
-          .set({
-            email_delivery_status: 'failed',
-            email_failure_reason: 'QUEUE_ENQUEUE_FAILED',
-            email_last_attempt_at: new Date(),
-            updated_at: new Date(),
-          })
-          .where('id', '=', result.invitation.id)
-          .execute();
-      });
-
-      result.invitation.email_delivery_status = 'failed';
-      result.invitation.email_failure_reason = 'QUEUE_ENQUEUE_FAILED';
-
-      throw new Error(`Failed to enqueue invitation delivery job: ${enqueueErr?.message || 'Queue error'}`);
-    }
+    await queueCommittedInvitation({
+      invitationId: result.invitation.id,
+      workspaceId,
+      encryptedToken: result.encryptedTokenPayload,
+      keyId: result.encryptedTokenPayload.keyId,
+    });
   }
 
   return result;
@@ -610,7 +602,7 @@ export async function resendWorkspaceInvitation(
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
     const newInvitationId = crypto.randomUUID();
 
-    let encryptedTokenPayload: any = null;
+    let encryptedTokenPayload: ReturnType<typeof encryptInvitationToken> | null = null;
     if (existing.invitee_email) {
       const aad = buildInvitationAad(newInvitationId);
       encryptedTokenPayload = encryptInvitationToken(rawToken, undefined, {
@@ -697,36 +689,12 @@ export async function resendWorkspaceInvitation(
 
   // 7. Post-commit enqueue: Enqueue pg-boss delivery job AFTER transaction commits to prevent worker visibility race (AUD-T3-02)
   if (result.invitation.invitee_email && result.encryptedTokenPayload) {
-    try {
-      const boss = getPgBoss();
-      await enqueueInvitationEmailJob(boss, {
-        invitationId: result.invitation.id,
-        workspaceId,
-        encryptedToken: result.encryptedTokenPayload,
-        keyId: result.encryptedTokenPayload.keyId,
-      });
-    } catch (enqueueErr: any) {
-      // In the rare event of enqueue failure after commit, record failure state in DB and fail closed
-      await withSystemContext(async (sysDb) => {
-        await sysDb
-          .updateTable('workspace_invitations')
-          .set({
-            email_delivery_status: 'failed',
-            email_failure_reason: 'QUEUE_ENQUEUE_FAILED',
-            email_last_attempt_at: new Date(),
-            updated_at: new Date(),
-          })
-          .where('id', '=', result.invitation.id)
-          .execute();
-      });
-
-      result.invitation.email_delivery_status = 'failed';
-      result.invitation.email_failure_reason = 'QUEUE_ENQUEUE_FAILED';
-
-      throw new Error(
-        `Failed to enqueue replacement invitation delivery job: ${enqueueErr?.message || 'Queue error'}`,
-      );
-    }
+    await queueCommittedInvitation({
+      invitationId: result.invitation.id,
+      workspaceId,
+      encryptedToken: result.encryptedTokenPayload,
+      keyId: result.encryptedTokenPayload.keyId,
+    });
   }
 
   return result;
@@ -814,8 +782,8 @@ export async function acceptInvitation(
       .where('token_hash', '=', tokenHash)
       .selectAll();
 
-    if (typeof (query as any).forUpdate === 'function') {
-      query = (query as any).forUpdate();
+    if (typeof query.forUpdate === 'function') {
+      query = query.forUpdate();
     }
 
     const invitation = await query.executeTakeFirst();

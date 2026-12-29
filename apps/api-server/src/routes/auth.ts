@@ -6,7 +6,6 @@ import {
   loginUser,
   rotateRefreshToken,
   logoutSession,
-  verifyAccessToken,
   TokenReuseError,
   createEmailVerificationChallenge,
   requestEmailVerificationChallenge,
@@ -129,7 +128,7 @@ authRouter.post(
           await transport.send(emailMsg);
           await finalizeVerificationChallengeDelivery(user.id, challenge.tokenHash);
           verificationEmailSent = true;
-        } catch (sendErr) {
+        } catch {
           // If delivery fails, clean up undelivered challenge so an unusable challenge does not linger
           try {
             await cleanupFailedVerificationChallenge(challenge.tokenHash);
@@ -262,43 +261,23 @@ const verifyEmailRequestSchema = z.object({
 
 authRouter.post(
   '/api/v1/auth/verify-email/request',
+  (req: Request, res: Response, next: NextFunction) => {
+    if (req.headers.authorization) return authMiddleware(req, res, next);
+    next();
+  },
   rateLimiter({
     keyPrefix: 'verify-email-req',
     windowSeconds: env.RATE_LIMIT_WINDOW_SECONDS,
     maxRequests: 5,
     failClosed: true,
-    keyExtractor: (req) => {
-      const authHeader = req.headers.authorization;
-      if (authHeader && authHeader.startsWith('Bearer ')) {
-        try {
-          const payload = verifyAccessToken(authHeader.substring(7));
-          if (payload.sub) return payload.sub as string;
-        } catch {}
-      }
-      return req.body?.email || req.ip || 'unknown';
-    },
+    keyExtractor: req => req.user?.userId || req.body?.email || req.ip || 'unknown',
   }),
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const parsed = verifyEmailRequestSchema.parse(req.body || {});
 
-      let targetUserId: string | null = null;
-      let targetEmail: string | null = null;
-
-      const authHeader = req.headers.authorization;
-      if (authHeader && authHeader.startsWith('Bearer ')) {
-        try {
-          const payload = verifyAccessToken(authHeader.substring(7));
-          if (payload.sub && payload.email) {
-            targetUserId = payload.sub as string;
-            targetEmail = (payload.email as string).trim().toLowerCase();
-          }
-        } catch {}
-      }
-
-      if (!targetEmail && parsed.email) {
-        targetEmail = parsed.email.trim().toLowerCase();
-      }
+      const targetUserId = req.user?.userId ?? null;
+      const targetEmail = (req.user?.email || parsed.email)?.trim().toLowerCase();
 
       if (!targetEmail) {
         res.status(400).json({ error: 'Email address is required', code: 'VALIDATION_ERROR' });
@@ -378,7 +357,7 @@ authRouter.post(
     try {
       const { token } = verifyEmailSchema.parse(req.body);
 
-      const result = await verifyEmailToken(token);
+      await verifyEmailToken(token);
 
       res.json({
         ok: true,

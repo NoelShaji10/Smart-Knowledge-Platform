@@ -2,6 +2,7 @@
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
 import { api, Document, setAccessToken } from '../lib/api';
 import { DocumentEditor } from '../components/editor/DocumentEditor';
 import { DocumentHeader } from '../components/documents/DocumentHeader';
@@ -24,9 +25,9 @@ vi.mock('@/components/ui', () => ({
   useToast: () => ({
     showToast: mockShowToast,
   }),
-  Button: ({ children, onClick, ...props }: any) =>
+  Button: ({ children, onClick, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement> & { loading?: boolean; variant?: string; size?: string }) =>
     React.createElement('button', { onClick, ...props }, children),
-  Badge: ({ children, variant, ...props }: any) =>
+  Badge: ({ children, variant, ...props }: React.HTMLAttributes<HTMLSpanElement> & { variant?: string }) =>
     React.createElement('span', { 'data-variant': variant, ...props }, children),
 }));
 
@@ -40,7 +41,7 @@ const stableMockProvider = {
   requestPersistenceFlush: () => {
     mockFlushPersistenceCalled = true;
   },
-} as any;
+};
 
 vi.mock('@/hooks/useCollaboration', () => ({
   useCollaboration: () => ({
@@ -290,6 +291,38 @@ describe('Phase 5 T3: Persistence and Truthful Save-State Model', () => {
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
+
+    it('keeps failed titles unsaved and supports explicit retry without a new edit', async () => {
+      const save = vi.spyOn(api, 'updateDocument').mockRejectedValueOnce(new Error('lost response'))
+        .mockResolvedValueOnce({ document: { ...baseDoc, title: 'Pending' } });
+      const container = document.body.appendChild(document.createElement('div'));
+      const root = createRoot(container);
+      try {
+        await act(async () => root.render(React.createElement(DocumentEditor, {
+          workspaceId: 'ws-1', document: baseDoc, collaborative: true,
+        })));
+        const title = container.querySelector('input[aria-label="Document Title"]')!;
+        act(() => {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(title, 'Pending');
+          title.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent('keydown', { ctrlKey: true, key: 's' }));
+        });
+        expect(save).toHaveBeenCalledTimes(1);
+        const unload = new Event('beforeunload', { cancelable: true });
+        window.dispatchEvent(unload);
+        expect(unload.defaultPrevented).toBe(true);
+        const retry = container.querySelector<HTMLButtonElement>('button[aria-label="Retry title save"]');
+        expect(retry).toBeTruthy();
+        await act(async () => retry!.click());
+        expect(save).toHaveBeenCalledTimes(2);
+        expect(save.mock.calls[1][2]).toEqual({ title: 'Pending' });
+      } finally {
+        act(() => root.unmount());
+        container.remove();
+      }
+    });
 
     it('does NOT claim "saved" when WebSocket is connecting', async () => {
       mockCollabStatus = 'connecting';
@@ -547,9 +580,9 @@ describe('Phase 5 T3: Persistence and Truthful Save-State Model', () => {
         },
         on: vi.fn(),
         off: vi.fn(),
-      } as any;
+      } as unknown as React.ComponentProps<typeof EditorStatusBar>['editor'];
 
-      const renderStatus = (collabStatus: any, saveState: any, readOnly = false) => {
+      const renderStatus = (collabStatus: React.ComponentProps<typeof EditorStatusBar>['collabStatus'], saveState: SaveState, readOnly = false) => {
         const container = document.createElement('div');
         const root = createRoot(container);
         act(() => {

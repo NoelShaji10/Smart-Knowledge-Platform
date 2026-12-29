@@ -1,3 +1,4 @@
+import { signalSnapshot } from '@knowledge/config';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as Y from 'yjs';
 import * as encoding from 'lib0/encoding';
@@ -22,7 +23,7 @@ class MockWebSocket extends EventEmitter {
   readyState: number = WebSocket.OPEN;
   sentData: Uint8Array[] = [];
 
-  send(data: Uint8Array | string, _options?: { binary?: boolean }) {
+  send(data: Uint8Array | string) {
     if (this.readyState !== WebSocket.OPEN) {
       throw new Error('Socket is not open');
     }
@@ -109,9 +110,10 @@ describe('Security Invariant: Collaboration Viewer Write Enforcement (T5)', () =
     syncProtocol.writeUpdate(encoder, maliciousUpdate!);
     const rawFrame = encoding.toUint8Array(encoder);
 
-    // Viewer sends raw Yjs update frame to server
+    const denied = signalSnapshot().frameDenied?.count ?? 0;
     handleIncomingMessage(connViewer, room, Buffer.from(rawFrame));
 
+    expect(signalSnapshot().frameDenied?.count).toBe(denied + 1);
     const stateAfter = room.doc.getText('content').toString();
 
     // 1. PROOF: Server Y.Doc state remains completely unchanged

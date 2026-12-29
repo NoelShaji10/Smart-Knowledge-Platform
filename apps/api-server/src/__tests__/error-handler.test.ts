@@ -1,7 +1,8 @@
+import express from 'express';
 import { describe, it, expect, vi } from 'vitest';
-import express, { Request, Response, NextFunction } from 'express';
+
 import request from 'supertest';
-import { z, ZodError } from 'zod';
+import { z } from 'zod';
 import { StaleFencingTokenError } from '@knowledge/types';
 import { errorHandler, AppError } from '../middleware/error-handler';
 import { createApiApp } from '../app';
@@ -122,7 +123,7 @@ describe('Task 1: API Error Contract & Error Handler', () => {
       });
     });
 
-    const res = await request(app).get('/test/db-failure');
+    const res = await request(app).get('/test/db-failure?ticket=CANARY').set('x-request-id','CANARY');
 
     expect(res.status).toBe(500);
     // Security check: client MUST receive safe envelope, NEVER raw SQL or schema names
@@ -132,7 +133,7 @@ describe('Task 1: API Error Contract & Error Handler', () => {
     expect(res.body.error).not.toContain('schema');
     expect(res.body.stack).toBeUndefined();
 
-    // Verification: server logs captured diagnostic details
+    expect(JSON.stringify(consoleSpy.mock.calls)).not.toMatch(/CANARY|sensitive_documents/);
     expect(consoleSpy).toHaveBeenCalled();
     consoleSpy.mockRestore();
   });
@@ -143,7 +144,7 @@ describe('Task 1: API Error Contract & Error Handler', () => {
     const app = createAppWithRoutes((router) => {
       router.get('/test/unavailable', () => {
         const err = new Error('Database pool exhausted');
-        (err as any).status = 503;
+        (err as Error & { status: number }).status = 503;
         throw err;
       });
     });

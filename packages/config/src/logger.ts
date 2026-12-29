@@ -96,8 +96,10 @@ export const logger = {
     console.warn(`[WARN] ${sanitizeString(message)}${payload}`);
   },
   error(message: string, err?: unknown, meta?: StructuredLogMeta): void {
-    const errInfo =
-      err instanceof Error
+    // Provider errors may contain arbitrary invitation or document content.
+    const errInfo = meta?.queue || meta?.invitationId || meta?.method || process.env.NODE_ENV === 'production'
+      ? { failure: true }
+      : err instanceof Error
         ? {
             name: err.name,
             message: sanitizeString(err.message),

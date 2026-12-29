@@ -19,7 +19,7 @@ export async function ensureBucketsExist(): Promise<void> {
           err?.code === 'BucketAlreadyExists';
 
         if (!isAlreadyExists) {
-          console.error(`Failed to create bucket ${bucket}:`, err?.message || err);
+          console.error(`Failed to create bucket ${bucket}`);
           throw err;
         }
       }

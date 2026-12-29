@@ -42,6 +42,7 @@ async function run() {
   await once(collab.server, 'listening');
   collab.internalServer.listen(0, '127.0.0.1');
   await once(collab.internalServer,'listening');
+  process.env.COLLAB_INTERNAL_URL = 'http://127.0.0.1:' + (collab.internalServer.address() as {port:number}).port;
   const port = (collab.server.address() as {port:number}).port;
   const require = createRequire(join(process.cwd(),'package.json'));
   const vite = require.resolve('vite',{ paths: [dirname(require.resolve('vitest'))] });
@@ -88,6 +89,7 @@ async function run() {
   });
   server.listen(0,'127.0.0.1');
   await once(server,'listening');
+  process.env.WEB_APP_URL = 'http://127.0.0.1:' + (server.address() as { port:number }).port;
   const profile = mkdtempSync(join(tmpdir(),'knowledge-offline-'));
   const chrome = spawn(executable, ['--headless=new','--no-first-run','--disable-sync',
     '--disable-background-networking','--disable-popup-blocking','--disable-background-timer-throttling',

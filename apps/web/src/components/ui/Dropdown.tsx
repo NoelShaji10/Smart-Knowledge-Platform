@@ -99,8 +99,8 @@ export function Dropdown({ trigger, items, align = 'left', className = '', ariaL
         aria-haspopup="menu"
         aria-label={
           ariaLabel ||
-          (React.isValidElement(trigger) && (trigger.props as any)?.['aria-label']
-            ? (trigger.props as any)['aria-label']
+          (React.isValidElement(trigger) && (trigger.props as { 'aria-label'?: string })?.['aria-label']
+            ? (trigger.props as { 'aria-label'?: string })['aria-label']
             : undefined)
         }
       >

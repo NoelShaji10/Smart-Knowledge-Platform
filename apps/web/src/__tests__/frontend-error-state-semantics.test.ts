@@ -10,7 +10,7 @@ import { api, ApiError, Workspace } from '../lib/api';
 // @ts-expect-error global IS_REACT_ACT_ENVIRONMENT
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-const el = React.createElement as any;
+const el = React.createElement as (component: React.ElementType, props?: object | null, ...children: React.ReactNode[]) => React.ReactElement;
 
 // Mock api methods
 vi.mock('../lib/api', async () => {
@@ -29,7 +29,7 @@ describe('Task 2: Frontend Error & State Semantics', () => {
   let container: HTMLDivElement;
   let root: Root;
 
-  const mockAuthValue: any = {
+  const mockAuthValue = {
     user: { id: 'user-1', email: 'test@example.com', displayName: 'Test User' },
     loading: false,
     error: null,
@@ -79,7 +79,7 @@ describe('Task 2: Frontend Error & State Semantics', () => {
     ]);
   }
 
-  const renderWithAuth = async (ui: any) => {
+  const renderWithAuth = async (ui: React.ReactNode) => {
     await act(async () => {
       root.render(el(AuthContext.Provider, { value: mockAuthValue }, ui));
       await Promise.resolve();

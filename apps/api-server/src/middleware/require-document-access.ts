@@ -1,21 +1,9 @@
 import { Request, Response, NextFunction } from 'express';
-import { WorkspaceRole, DocumentRole } from '@knowledge/types';
 import {
   getEffectiveDocumentRole,
-  DocumentCapabilities,
 } from '../lib/document-permission-service';
 
 export type DocumentCapability = 'read' | 'edit' | 'move' | 'archive' | 'manage_permissions';
-
-declare global {
-  namespace Express {
-    interface Request {
-      documentRole?: WorkspaceRole | DocumentRole;
-      documentCapabilities?: DocumentCapabilities;
-      documentId?: string;
-    }
-  }
-}
 
 export function requireDocumentAccess(capability: DocumentCapability) {
   return async (req: Request, res: Response, next: NextFunction) => {

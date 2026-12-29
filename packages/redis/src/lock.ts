@@ -235,8 +235,8 @@ export async function releaseRedisLock(handle: DistributedLockHandle): Promise<b
     const redis = getRedisClient();
     const result = await redis.eval(RELEASE_LUA_SCRIPT, 1, handle.redisKey, handle.lockId);
     return result === 1;
-  } catch (err: any) {
-    console.warn(`[redis-lock] Error releasing lock for ${handle.resourceKey}: ${err?.message}`);
+  } catch {
+    console.warn('[redis-lock] Error releasing lock');
     return false;
   }
 }

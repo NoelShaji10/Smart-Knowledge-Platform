@@ -1,4 +1,4 @@
-import { documentAccess, lockAccessRevision } from '@knowledge/database';
+import { documentAccess, lockAccessRevision, lockActiveSession } from '@knowledge/database';
 import { Router, Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import { z } from 'zod';
@@ -34,6 +34,7 @@ wsTicketRouter.post(
       const userId = req.user!.userId;
 
       const accessRevision = await req.db!.execute(async db => {
+        if (!await lockActiveSession(db, req.user!)) return null;
         const revision = await lockAccessRevision(db, workspaceId);
         const access = await documentAccess(db, workspaceId, [documentId]);
         return access.get(documentId)?.capabilities.canRead ? revision : null;
@@ -48,6 +49,8 @@ wsTicketRouter.post(
       const redis = getRedisClient();
 
       const ticketData = {
+        sessionId: req.user!.sessionId,
+        accessExpiresAt: req.user!.accessExpiresAt,
         accessRevision,
         userId,
         workspaceId,

@@ -1,4 +1,5 @@
 import { liveEdit } from './fixtures/live-edit';
+import { sessionScope } from './fixtures/session';
 import { createApiApp } from '../../apps/api-server/src/app';
 import { describe, it, expect, beforeAll } from 'vitest';
 import { runMigrations, getSystemDb, createScopedDb } from '@knowledge/database';
@@ -213,7 +214,9 @@ describe('Document Core Service Integration Tests', () => {
     await expect(updateDocument(scopedDbA, workspaceA_id, doc.id, { title: 'unverified' }))
       .rejects.toMatchObject({ status: 403 });
     const session = await liveEdit(createApiApp(), token, workspaceA_id, doc.id);
-    const updated = await updateDocument(scopedDbA, workspaceA_id, doc.id, {
+    await expect(updateDocument(scopedDbA, workspaceA_id, doc.id, { title: 'missing session' }, session.handle))
+      .rejects.toMatchObject({ status: 403 });
+    const updated = await updateDocument(sessionScope(token), workspaceA_id, doc.id, {
       title: 'Updated Title',
       contentText: 'Updated Content',
     }, session.handle);

@@ -36,6 +36,7 @@ export function DocumentPermissionsModal({
   const [permissions, setPermissions] = useState<DocumentPermissionOverride[]>([]);
   const [members, setMembers] = useState<WorkspaceMemberItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [targetUserId, setTargetUserId] = useState('');
   const [targetRole, setTargetRole] = useState<'editor' | 'viewer' | 'none'>('editor');
   const [submitLoading, setSubmitLoading] = useState(false);
@@ -43,6 +44,7 @@ export function DocumentPermissionsModal({
 
   const fetchPermissionsAndMembers = useCallback(async () => {
     setLoading(true);
+    setLoadFailed(false);
     try {
       const [permRes, memberRes] = await Promise.all([
         api.listDocumentPermissions(workspaceId, documentId),
@@ -52,6 +54,8 @@ export function DocumentPermissionsModal({
       setMembers(memberRes.members || []);
     } catch (err) {
       setPermissions([]);
+      setMembers([]);
+      setLoadFailed(true);
       if (err instanceof ApiError && err.status === 403) {
         showToast('Access denied: You cannot manage permissions for this document', 'error');
         onClose();
@@ -88,6 +92,7 @@ export function DocumentPermissionsModal({
 
   const handleGrantPermission = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading || loadFailed || submitLoading) return;
     const cleanUserId = targetUserId.trim();
     if (!cleanUserId) {
       showToast('Please select or enter a Target User', 'error');
@@ -248,7 +253,7 @@ export function DocumentPermissionsModal({
                 type="submit"
                 variant="primary"
                 loading={submitLoading}
-                disabled={!targetUserId.trim() || submitLoading}
+                disabled={!targetUserId.trim() || submitLoading || loading || loadFailed}
                 className={styles.grantBtn}
               >
                 Grant Override
@@ -269,6 +274,10 @@ export function DocumentPermissionsModal({
 
           {loading ? (
             <Skeleton height={72} />
+          ) : loadFailed ? (
+            <p role="alert">Permissions unavailable.{' '}
+              <button type="button" aria-label="Retry permissions" onClick={fetchPermissionsAndMembers}>Retry</button>
+            </p>
           ) : permissions.length === 0 ? (
             <div className={styles.emptyCard}>
               <span className={styles.emptyTitle}>No explicit permission overrides</span>
@@ -291,7 +300,7 @@ export function DocumentPermissionsModal({
                       <div className={styles.userEmail}>{perm.email || perm.id}</div>
                       <div className={styles.badgeRow}>
                         <span className={styles.metaText}>
-                          Workspace: <Badge variant={wsRole as any}>{wsRole}</Badge>
+                          Workspace: <Badge variant={wsRole}>{wsRole}</Badge>
                         </span>
                         <span className={styles.metaText}>
                           Effective: <Badge variant={perm.role === 'none' ? 'admin' : perm.role === 'editor' ? 'editor' : 'viewer'}>{effectiveLabel}</Badge>

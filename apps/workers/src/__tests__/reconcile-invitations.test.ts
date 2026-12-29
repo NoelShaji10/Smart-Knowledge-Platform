@@ -12,11 +12,11 @@ describe('Reconciliation Worker: reconcilePendingInvitationEmails (AUD-T3-05)', 
   const rawToken = 'raw_invitation_secret_for_reconciliation_test';
   const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
 
-  let mockRows: any[];
-  let mockBossSend: any;
+  let mockRows: Array<Record<string, unknown> & { expires_at: Date; email_queued_at: Date }>;
+  let mockBossSend: ReturnType<typeof vi.fn>;
   let mockBoss: PgBoss;
 
-  function createEncryptedTokenEnvelope(id: string): any {
+  function createEncryptedTokenEnvelope(id: string) {
     const aad = emailModule.buildInvitationAad(id);
     return emailModule.encryptInvitationToken(rawToken, undefined, {
       associatedData: aad,
@@ -47,16 +47,16 @@ describe('Reconciliation Worker: reconcilePendingInvitationEmails (AUD-T3-05)', 
     ];
 
     // Mock withSystemContext to query and update mockRows
-    vi.spyOn(databaseModule, 'withSystemContext').mockImplementation(async (callback: any) => {
-      const mockDb: any = {
+    vi.spyOn(databaseModule, 'withSystemContext').mockImplementation(async (callback) => {
+      const mockDb = {
         selectFrom: () => {
           let filterStatus: string | null = null;
           let filterBefore: Date | null = null;
 
-          const builder: any = {
-            where: (col: string, op: string, val: any) => {
-              if (col === 'email_delivery_status') filterStatus = val;
-              if (col === 'email_queued_at') filterBefore = val;
+          const builder = {
+            where: (col: string, op: string, val: string | Date | null) => {
+              if (col === 'email_delivery_status' && typeof val === 'string') filterStatus = val;
+              if (col === 'email_queued_at' && val instanceof Date) filterBefore = val;
               return builder;
             },
             select: () => builder,
@@ -74,15 +74,15 @@ describe('Reconciliation Worker: reconcilePendingInvitationEmails (AUD-T3-05)', 
           return builder;
         },
         updateTable: () => {
-          let setVals: any = {};
+          let setVals: Record<string, unknown> = {};
           let targetId: string | null = null;
 
-          const builder: any = {
-            set: (vals: any) => {
+          const builder = {
+            set: (vals: Record<string, unknown>) => {
               setVals = vals;
               return builder;
             },
-            where: (col: string, op: string, val: any) => {
+            where: (col: string, op: string, val: string) => {
               if (col === 'id') targetId = val;
               return builder;
             },
@@ -98,7 +98,7 @@ describe('Reconciliation Worker: reconcilePendingInvitationEmails (AUD-T3-05)', 
         },
       };
 
-      return callback(mockDb);
+      return callback(mockDb as unknown as Parameters<typeof callback>[0]);
     });
 
     mockBossSend = vi.fn().mockResolvedValue('job-uuid-recovered-123');
@@ -201,14 +201,17 @@ describe('Reconciliation Worker: reconcilePendingInvitationEmails (AUD-T3-05)', 
     // Run 1: Enqueued
     const run1 = await reconcilePendingInvitationEmails(mockBoss);
     expect(run1.enqueued).toBe(1);
+    expect((await reconcilePendingInvitationEmails(mockBoss)).discovered).toBe(0);
 
     // Run 2: pg-boss deduplicates active singleton job
+    mockRows[0].email_queued_at = new Date(Date.now() - 60000);
     mockBossSend.mockResolvedValue(null);
     const run2 = await reconcilePendingInvitationEmails(mockBoss);
     expect(run2.enqueued).toBe(0);
     expect(run2.skipped).toBe(1);
 
     // Run 3: Same safe skip
+    mockRows[0].email_queued_at = new Date(Date.now() - 60000);
     const run3 = await reconcilePendingInvitationEmails(mockBoss);
     expect(run3.enqueued).toBe(0);
     expect(run3.skipped).toBe(1);

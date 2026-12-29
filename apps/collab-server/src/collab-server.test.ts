@@ -33,7 +33,7 @@ class MockWebSocket extends EventEmitter {
   readyState: number = WebSocket.OPEN;
   sentData: Uint8Array[] = [];
 
-  send(data: Uint8Array | string, _options?: { binary?: boolean }) {
+  send(data: Uint8Array | string) {
     if (this.readyState !== WebSocket.OPEN) {
       throw new Error('Socket is not open');
     }
@@ -586,7 +586,7 @@ describe('T1, T2 & T5: Collab Server Yjs Sync, Room Manager & Viewer Write Enfor
       if (room.inFlightPersistence) {
         try {
           await room.inFlightPersistence;
-        } catch {}
+        } catch { /* Best effort only. */ }
       }
 
       const errorMessages = mockWs.sentData

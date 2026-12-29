@@ -1,6 +1,8 @@
 import { getRedisClient } from '@knowledge/redis';
 
-export interface TicketData {
+import type { SessionProof } from '@knowledge/database';
+
+export interface TicketData extends SessionProof {
   userId: string;
   workspaceId: string;
   accessRevision: string;

@@ -13,7 +13,7 @@ import { api, Document, ApiError } from '../lib/api';
 // @ts-expect-error global IS_REACT_ACT_ENVIRONMENT
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-const el = React.createElement as any;
+const el = React.createElement as (component: React.ElementType, props?: object | null, ...children: React.ReactNode[]) => React.ReactElement;
 
 // Mock Toast context
 const mockShowToast = vi.fn();
@@ -90,7 +90,7 @@ describe('Phase 5 — T5: Reliable Permission & Viewer Experience Tests', () => 
         isActive: vi.fn().mockReturnValue(false),
         can: vi.fn().mockReturnValue({ undo: () => true, redo: () => true }),
         chain: vi.fn(),
-      } as any;
+      } as unknown as React.ComponentProps<typeof EditorToolbar>['editor'];
 
       await act(async () => {
         root.render(
@@ -128,7 +128,7 @@ describe('Phase 5 — T5: Reliable Permission & Viewer Experience Tests', () => 
         isActive: vi.fn().mockReturnValue(false),
         can: vi.fn().mockReturnValue({ undo: () => true, redo: () => true }),
         chain: vi.fn(),
-      } as any;
+      } as unknown as React.ComponentProps<typeof EditorToolbar>['editor'];
 
       await act(async () => {
         root.render(
@@ -157,7 +157,7 @@ describe('Phase 5 — T5: Reliable Permission & Viewer Experience Tests', () => 
         isActive: vi.fn().mockReturnValue(false),
         can: vi.fn().mockReturnValue({ undo: () => true, redo: () => true }),
         chain: vi.fn(),
-      } as any;
+      } as unknown as React.ComponentProps<typeof EditorToolbar>['editor'];
 
       await act(async () => {
         root.render(
@@ -195,7 +195,7 @@ describe('Phase 5 — T5: Reliable Permission & Viewer Experience Tests', () => 
         updated_at: new Date().toISOString(),
       };
 
-      const mockNavContext: any = {
+      const mockNavContext = {
         documents: [mockDoc],
         activeDocuments: [mockDoc],
         archivedDocuments: [],
@@ -208,7 +208,7 @@ describe('Phase 5 — T5: Reliable Permission & Viewer Experience Tests', () => 
         getAncestors: vi.fn().mockReturnValue([]),
       };
 
-      const mockWsContext: any = {
+      const mockWsContext = {
         activeWorkspace: { id: 'ws-1', name: 'Viewer WS', slug: 'viewer-ws' },
         userRole: 'viewer', // Viewer user
       };
@@ -253,7 +253,7 @@ describe('Phase 5 — T5: Reliable Permission & Viewer Experience Tests', () => 
       };
 
       const updateDocumentMock = vi.fn();
-      const mockNavContext: any = {
+      const mockNavContext = {
         documents: [mockDoc],
         activeDocuments: [mockDoc],
         archivedDocuments: [],
@@ -266,7 +266,7 @@ describe('Phase 5 — T5: Reliable Permission & Viewer Experience Tests', () => 
         getAncestors: vi.fn().mockReturnValue([]),
       };
 
-      const mockWsContext: any = {
+      const mockWsContext = {
         activeWorkspace: { id: 'ws-1', name: 'Test WS', slug: 'test' },
         userRole: 'editor',
       };
@@ -345,7 +345,7 @@ describe('Phase 5 — T5: Reliable Permission & Viewer Experience Tests', () => 
         updated_at: new Date().toISOString(),
       };
 
-      const mockWsContext: any = {
+      const mockWsContext = {
         activeWorkspace: { id: 'ws-1', name: 'Viewer Workspace', slug: 'viewer-ws' },
         userRole: 'viewer',
         loading: false,
@@ -353,7 +353,7 @@ describe('Phase 5 — T5: Reliable Permission & Viewer Experience Tests', () => 
         loadWorkspace: vi.fn(),
       };
 
-      const mockNavContext: any = {
+      const mockNavContext = {
         documents: [mockDoc],
         activeDocuments: [mockDoc],
         archivedDocuments: [],
@@ -398,7 +398,7 @@ describe('Phase 5 — T5: Reliable Permission & Viewer Experience Tests', () => 
         updated_at: new Date().toISOString(),
       };
 
-      const mockWsContext: any = {
+      const mockWsContext = {
         activeWorkspace: { id: 'ws-1', name: 'Admin Workspace', slug: 'admin-ws' },
         userRole: 'admin',
         loading: false,
@@ -406,7 +406,7 @@ describe('Phase 5 — T5: Reliable Permission & Viewer Experience Tests', () => 
         loadWorkspace: vi.fn(),
       };
 
-      const mockNavContext: any = {
+      const mockNavContext = {
         documents: [mockDoc],
         activeDocuments: [mockDoc],
         archivedDocuments: [],

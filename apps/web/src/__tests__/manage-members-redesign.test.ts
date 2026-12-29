@@ -7,8 +7,7 @@ import { AuthContext } from '../contexts/AuthContext';
 import { WorkspaceContext } from '../contexts/WorkspaceContext';
 import WorkspaceMembersPage from '../app/(app)/workspaces/[workspaceId]/members/page';
 import { InviteMemberModal } from '../components/members/InviteMemberModal';
-import { ConfirmationModal } from '../components/members/ConfirmationModal';
-import { ResendResultModal } from '../components/members/ResendResultModal';
+
 import { formatDeliveryError } from '../components/members/invitationUtils';
 
 // Configure act environment for React 18
@@ -17,7 +16,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 const mockPush = vi.fn();
 const mockReplace = vi.fn();
-let mockPathname = '/workspaces/ws-101/members';
+const mockPathname = '/workspaces/ws-101/members';
 
 vi.mock('next/navigation', () => ({
   useRouter: () => ({
@@ -38,7 +37,7 @@ vi.mock('@/components/ui', async () => {
   };
 });
 
-const el = React.createElement as any;
+const el = React.createElement as (component: React.ElementType, props?: object | null, ...children: React.ReactNode[]) => React.ReactElement;
 
 function setInputValue(input: HTMLInputElement, value: string) {
   const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
@@ -58,12 +57,6 @@ describe('Phase 5: Workspace Members & Invitations UI Redesign Test Suite', () =
     id: 'user-owner',
     email: 'owner@example.com',
     displayName: 'Noel Owner',
-  };
-
-  const mockAdminUser = {
-    id: 'user-admin',
-    email: 'admin@example.com',
-    displayName: 'Alice Admin',
   };
 
   const mockViewerUser = {
@@ -169,7 +162,7 @@ describe('Phase 5: Workspace Members & Invitations UI Redesign Test Suite', () =
   });
 
   const renderPage = async (options: {
-    user?: any;
+    user?: { id: string; email: string; displayName: string };
     userRole?: 'owner' | 'admin' | 'editor' | 'viewer';
     members?: WorkspaceMemberListItem[];
     invitations?: WorkspaceInvitation[];
@@ -268,7 +261,7 @@ describe('Phase 5: Workspace Members & Invitations UI Redesign Test Suite', () =
     });
 
     it('allows Workspace Owner to change role of any non-owner member via ConfirmationModal', async () => {
-      const changeRoleSpy = vi.spyOn(api, 'changeWorkspaceMemberRole').mockResolvedValue({} as any);
+      const changeRoleSpy = vi.spyOn(api, 'changeWorkspaceMemberRole').mockResolvedValue({ member: { userId: 'user-admin', role: 'editor' } });
       await renderPage();
 
       const adminSelect = container.querySelector(
@@ -300,7 +293,7 @@ describe('Phase 5: Workspace Members & Invitations UI Redesign Test Suite', () =
     });
 
     it('allows member removal with destructive ConfirmationModal', async () => {
-      const removeSpy = vi.spyOn(api, 'removeWorkspaceMember').mockResolvedValue({} as any);
+      const removeSpy = vi.spyOn(api, 'removeWorkspaceMember').mockResolvedValue({ ok: true });
       await renderPage();
 
       const removeEditorBtn = Array.from(container.querySelectorAll('button')).find(
@@ -338,9 +331,9 @@ describe('Phase 5: Workspace Members & Invitations UI Redesign Test Suite', () =
       expect(invHeading?.textContent).toBe('Invitations');
       expect(container.textContent).toContain('3'); // 3 invitations count
 
-      // Row 1: Email-bound pending invite with Email Sent
+      // Row 1: Email-bound pending invite with Accepted by provider
       expect(container.textContent).toContain('pending.colleague@example.com');
-      expect(container.textContent).toContain('Email Sent');
+      expect(container.textContent).toContain('Accepted by provider');
       expect(container.textContent).toContain('pending');
 
       // Row 2: Shareable link (accepted)
@@ -357,7 +350,7 @@ describe('Phase 5: Workspace Members & Invitations UI Redesign Test Suite', () =
     });
 
     it('triggers Revoke ConfirmationModal on Revoke click', async () => {
-      const revokeSpy = vi.spyOn(api, 'revokeWorkspaceInvitation').mockResolvedValue({} as any);
+      const revokeSpy = vi.spyOn(api, 'revokeWorkspaceInvitation').mockResolvedValue({ ok: true, message: 'Revoked' });
       await renderPage();
 
       const revokeBtn = Array.from(container.querySelectorAll('button')).find((b) =>
@@ -415,7 +408,7 @@ describe('Phase 5: Workspace Members & Invitations UI Redesign Test Suite', () =
       });
 
       expect(resendSpy).toHaveBeenCalledWith('ws-101', 'inv-1');
-      expect(mockShowToast).toHaveBeenCalledWith('Invitation replaced and email sent', 'success');
+      expect(mockShowToast).toHaveBeenCalledWith('Invitation replaced and email queued', 'success');
 
       // ResendResultModal displays the new URL
       expect(document.body.textContent).toContain('New Invitation Link Generated');

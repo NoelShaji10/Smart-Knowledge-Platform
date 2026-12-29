@@ -130,6 +130,7 @@ export function registerEditSession(workspaceId: string, documentId: string, han
 }
 
 let sessionEpoch = 0;
+const pendingVersions = new Map<string, { id: string; busy: boolean }>();
 let inMemoryAccessToken: string | null = null;
 let refreshPromise: Promise<string> | null = null;
 let authStateListeners: Array<() => void> = [];
@@ -143,6 +144,7 @@ export function setAccessToken(token: string | null): void {
   const after = sessionFromToken(token);
   if (!token || before?.account !== after?.account) {
     sessionEpoch++;
+    pendingVersions.clear();
     editHandles.clear();
     refreshPromise = null;
   }
@@ -268,7 +270,7 @@ export async function withRetry<T>(
   let attempt = 0;
   let delay = initialDelayMs;
 
-  while (true) {
+  for (;;) {
     try {
       return await fn();
     } catch (err) {
@@ -361,13 +363,9 @@ export async function apiRequest<T>(
   }
 
   if (response.status === 401 && !isRetry && endpoint !== '/api/v1/auth/refresh' && endpoint !== '/api/v1/auth/login') {
-    try {
-      const newToken = await refreshAccessTokenSingleFlight();
-      headers.set('Authorization', `Bearer ${newToken}`);
-      return apiRequest<T>(endpoint, { ...options, headers }, true);
-    } catch (refreshErr) {
-      throw refreshErr;
-    }
+    const newToken = await refreshAccessTokenSingleFlight();
+    headers.set('Authorization', `Bearer ${newToken}`);
+    return apiRequest<T>(endpoint, { ...options, headers }, true);
   }
 
   if (!response.ok) {
@@ -390,6 +388,28 @@ export async function apiRequest<T>(
   }
 
   return response.json() as Promise<T>;
+}
+
+// A response can be lost after the server commits. Retain the intent across
+// retries in this authenticated tab, including a remount of the history panel.
+async function versionRequest<T>(endpoint: string): Promise<T> {
+  const intent = pendingVersions.get(endpoint) ?? { id: crypto.randomUUID(), busy: false };
+  if (intent.busy) throw new ApiError('Version request already in progress', 409);
+  pendingVersions.set(endpoint, intent);
+  intent.busy = true;
+  try {
+    const result = await apiRequest<T>(endpoint, {
+      method: 'POST', headers: { 'Idempotency-Key': intent.id },
+    });
+    if (pendingVersions.get(endpoint) === intent) pendingVersions.delete(endpoint);
+    return result;
+  } catch (error) {
+    if (error instanceof ApiError && error.status >= 400 && error.status < 500 &&
+        error.status !== 408 && pendingVersions.get(endpoint) === intent) pendingVersions.delete(endpoint);
+    throw error;
+  } finally {
+    intent.busy = false;
+  }
 }
 
 export interface Document {
@@ -683,14 +703,11 @@ export const api = {
     ),
 
   createVersion: (workspaceId: string, documentId: string) =>
-    apiRequest<{ version: DocumentVersion }>(`/api/v1/workspaces/${workspaceId}/documents/${documentId}/versions`, {
-      method: 'POST',
-    }),
+    versionRequest<{ version: DocumentVersion }>(`/api/v1/workspaces/${workspaceId}/documents/${documentId}/versions`),
 
   restoreVersion: (workspaceId: string, documentId: string, versionNumber: number) =>
-    apiRequest<{ document: Document; newVersion: DocumentVersion }>(
+    versionRequest<{ document: Document; newVersion: DocumentVersion }>(
       `/api/v1/workspaces/${workspaceId}/documents/${documentId}/versions/${versionNumber}/restore`,
-      { method: 'POST' },
     ),
 
   requestWsTicket: (workspaceId: string, documentId: string) =>

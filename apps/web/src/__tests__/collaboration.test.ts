@@ -315,6 +315,7 @@ describe('Phase 4 T3 & T4: Frontend Collaboration Provider & Awareness Integrati
 
         expect(provider.status).toBe('connecting');
 
+        expect(provider.reconnectCount).toBe(1);
         // Advance timers past backoff delay (~1000ms ± 20%)
         await vi.advanceTimersByTimeAsync(1500);
 

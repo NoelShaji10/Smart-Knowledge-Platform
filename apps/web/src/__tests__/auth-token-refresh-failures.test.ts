@@ -19,7 +19,7 @@ describe('Task 5: Authentication and Token Refresh Failures', () => {
     setAccessToken('stale-token');
     let refreshCallCount = 0;
 
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
       const urlStr = String(url);
       if (urlStr.includes('/api/v1/auth/refresh')) {
         refreshCallCount++;
@@ -108,7 +108,7 @@ describe('Task 5: Authentication and Token Refresh Failures', () => {
     let refreshCalls = 0;
     let requestCalls = 0;
 
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
       const urlStr = String(url);
       if (urlStr.includes('/api/v1/auth/refresh')) {
         refreshCalls++;

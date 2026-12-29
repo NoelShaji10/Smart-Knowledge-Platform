@@ -11,7 +11,7 @@ describe('Phase 3 T8: Final Editor Integration & Polish Tests', () => {
       expect(extensions).toBeDefined();
       expect(extensions.length).toBeGreaterThanOrEqual(12);
 
-      const extensionNames = extensions.map((ext: any) => ext.name);
+      const extensionNames = extensions.map((ext) => ext.name);
 
       expect(extensionNames).toContain('starterKit');
       expect(extensionNames).toContain('placeholder');
@@ -28,12 +28,12 @@ describe('Phase 3 T8: Final Editor Integration & Polish Tests', () => {
     });
 
     it('retains Phase 4 collaboration injection boundary (additionalExtensions)', () => {
-      const mockCollabExt = { name: 'collaboration', type: 'extension' } as any;
+      const mockCollabExt = { name: 'collaboration', type: 'extension' };
       const extensions = getDefaultEditorExtensions({
-        additionalExtensions: [mockCollabExt],
+        additionalExtensions: [mockCollabExt as import('@tiptap/react').Extension],
       });
 
-      const extensionNames = extensions.map((ext: any) => ext.name);
+      const extensionNames = extensions.map((ext) => ext.name);
       expect(extensionNames).toContain('collaboration');
     });
   });

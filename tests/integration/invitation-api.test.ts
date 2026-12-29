@@ -3,7 +3,7 @@ import request from 'supertest';
 import { createApiApp } from '../../apps/api-server/src/app';
 import { runMigrations, getSystemDb, withSystemContext } from '@knowledge/database';
 import * as databaseModule from '@knowledge/database';
-import { registerUser, loginUser, issueAccessToken, createEmailVerificationChallenge, verifyEmailToken } from '@knowledge/auth';
+import { registerUser, loginUser, createEmailVerificationChallenge, verifyEmailToken } from '@knowledge/auth';
 import { createWorkspace } from '../../apps/api-server/src/lib/workspace-service';
 import { getRedisClient } from '@knowledge/redis';
 import { logger } from '@knowledge/config';
@@ -571,16 +571,9 @@ describe('Workspace Invitations HTTP API & Security Integration Tests', () => {
         .set('Authorization', `Bearer ${ownerToken}`)
         .send({ role: 'viewer', email: targetEmail });
 
-      // Issue token for externalUserB whose email does NOT match targetEmail,
-      // even if authoritative claim is present
-      const tokenWithVerifiedClaim = issueAccessToken({
-        id: externalUserB.id,
-        email: externalUserB.email,
-      });
-
       const acceptRes = await request(app)
         .post(`/api/v1/invitations/${createRes.body.rawToken}/accept`)
-        .set('Authorization', `Bearer ${tokenWithVerifiedClaim}`);
+        .set('Authorization', `Bearer ${externalTokenB}`);
 
       // Since session email does not match targetEmail, it must reject
       expect([403]).toContain(acceptRes.status);

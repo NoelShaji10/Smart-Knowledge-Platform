@@ -1,3 +1,4 @@
+import { observe } from '@knowledge/config';
 import { withSystemContext } from '@knowledge/database';
 import { enqueueInvitationEmailJob, PgBoss } from '@knowledge/jobs';
 import { logger } from '@knowledge/config';
@@ -49,6 +50,7 @@ export async function reconcilePendingInvitationEmails(
   const candidates = await withSystemContext(async (db) => {
     return db
       .selectFrom('workspace_invitations')
+      .where('status', '=', 'pending')
       .where('email_delivery_status', '=', 'queued')
       .where('email_queued_at', '<=', staleThreshold)
       .where('encrypted_token', 'is not', null)
@@ -73,6 +75,7 @@ export async function reconcilePendingInvitationEmails(
     return result;
   }
 
+  observe('sweep');
   logger.info(`Discovered ${candidates.length} potentially stranded queued invitations for delivery reconciliation`, {
     staleThresholdMs,
   });
@@ -104,6 +107,8 @@ export async function reconcilePendingInvitationEmails(
             updated_at: now,
           })
           .where('id', '=', invitation.id)
+          .where('token_hash', '=', invitation.token_hash)
+          .where('email_delivery_status', '=', 'queued')
           .where('status', '=', 'pending')
           .execute();
       });
@@ -112,17 +117,17 @@ export async function reconcilePendingInvitationEmails(
     }
 
     // 4. Reconstruct authenticated encrypted token envelope
-    let encryptedToken: any;
+    let encryptedToken: import('@knowledge/jobs').SendInvitationEmailJobPayload['encryptedToken'];
     try {
       encryptedToken =
         typeof invitation.encrypted_token === 'string'
           ? JSON.parse(invitation.encrypted_token)
-          : invitation.encrypted_token;
+          : invitation.encrypted_token as unknown as typeof encryptedToken;
 
       if (!encryptedToken || !encryptedToken.ciphertext || !encryptedToken.iv || !encryptedToken.tag) {
         throw new Error('Encrypted token envelope is missing required cryptographic fields');
       }
-    } catch (parseErr: any) {
+    } catch (parseErr) {
       logger.error('Failed to parse encrypted token envelope during reconciliation', parseErr, {
         invitationId: invitation.id,
       });
@@ -136,6 +141,9 @@ export async function reconcilePendingInvitationEmails(
             updated_at: now,
           })
           .where('id', '=', invitation.id)
+          .where('token_hash', '=', invitation.token_hash)
+          .where('status', '=', 'pending')
+          .where('email_delivery_status', '=', 'queued')
           .execute();
       });
       result.failed++;
@@ -151,6 +159,14 @@ export async function reconcilePendingInvitationEmails(
         keyId: encryptedToken.keyId,
       });
 
+      // Rotate even unconfirmed jobs behind older candidates on the next pass.
+      await withSystemContext(db => db.updateTable('workspace_invitations')
+        .set({ email_queued_at: now })
+        .where('id', '=', invitation.id)
+        .where('token_hash', '=', invitation.token_hash)
+        .where('status', '=', 'pending')
+        .where('email_delivery_status', '=', 'queued')
+        .execute());
       if (jobId) {
         logger.info('Successfully recovered and enqueued stranded invitation email job', {
           invitationId: invitation.id,
@@ -158,13 +174,13 @@ export async function reconcilePendingInvitationEmails(
         });
         result.enqueued++;
       } else {
-        // pg-boss singleton deduplication: active job already exists
-        logger.info('Invitation delivery job already active in pg-boss; deduplicated', {
+        logger.warn('No new invitation job confirmed, retaining queued state', {
           invitationId: invitation.id,
         });
         result.skipped++;
       }
-    } catch (enqueueErr: any) {
+    } catch (enqueueErr) {
+      observe('queueUnconfirmed');
       logger.error('Failed to re-enqueue stranded invitation delivery job during reconciliation', enqueueErr, {
         invitationId: invitation.id,
       });

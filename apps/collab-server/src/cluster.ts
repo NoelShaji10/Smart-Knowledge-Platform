@@ -1,3 +1,4 @@
+import { observe } from '@knowledge/config';
 import { randomUUID, createHash, createHmac } from 'node:crypto';
 import { getEnv, privateOrigin } from '@knowledge/config';
 import { getDocChannel, getRedisClient } from '@knowledge/redis';
@@ -42,7 +43,8 @@ type PeerState = {
   writer?: string; epoch?: number;
 };
 type Wire = { id: string; epoch: number; node: string; op: string; kind: string; data: string; writer?: string };
-type Command = { userId: string; workspaceId: string; operationId?: string; versionNumber?: number; handle?: string };
+type Command = { userId: string; workspaceId: string; operationId?: string; versionNumber?: number; handle?: string;
+  session?: { sessionId: string } };
 
 export function configuredCluster() {
   const { COLLAB_INSTANCE_ID: name, COLLAB_PEERS: json } = getEnv();
@@ -147,9 +149,10 @@ export class Cluster {
   }
   private async owner(id: string) {
     requireState(this.redis.status === 'ready' && this.sub.status === 'ready');
+    observe('leaseCheck');
     const value = await this.redis.eval(
       "local v=redis.call('get',KEYS[1]); if not v or v==ARGV[1] then redis.call('psetex',KEYS[1],ARGV[2],ARGV[1]); return ARGV[1] end return v",
-      1,key(id),this.token,leaseMs).catch(() => { throw new Unavailable(); }) as string;
+      1,key(id),this.token,leaseMs).catch(() => { observe('leaseError'); throw new Unavailable(); }) as string;
     requireState(value === this.token || this.others.includes(ownerName(value)));
     return value;
   }
@@ -165,7 +168,7 @@ export class Cluster {
         headers:{'content-type':'application/json','x-internal-key':this.secret,'x-collab-from':this.name},
         body:body === undefined ? undefined : JSON.stringify(body),
       });
-      return { status:res.status, data:await res.json() as any };
+      return { status:res.status, data:await res.json() as Record<string, unknown> };
     } catch { throw new Unavailable(); }
   }
   private async rpc(node: string,id: string,body: unknown) {
@@ -201,6 +204,7 @@ export class Cluster {
     if (request.kind === 'pause') requireState(!this.buffers.has(id));
     if (!s) return {};
     if (s.epoch !== request.epoch) {
+      observe('epochDrop');
       const row = await readMetadata(id);
       requireState(Number(row?.restore_epoch) > s.epoch);
       await this.dispose(s);
@@ -218,6 +222,7 @@ export class Cluster {
   private proof(s: State, edit: Command) {
     if (!this.writable(s) || !edit.handle) return;
     return [...s.room.connections].find(c => c.canEdit && c.editHandle === edit.handle &&
+      c.sessionId === edit.session?.sessionId && c.accessExpiresAt && c.accessExpiresAt > Date.now() &&
       c.userId === edit.userId && c.workspaceId === edit.workspaceId && c.ws.readyState === 1)?.accessRevision;
   }
 
@@ -441,10 +446,11 @@ export class Cluster {
           if (s.retryAt && Date.now()-s.retryAt >= 30000 && digest(s.room) !== s.candidate) {
             const bytes = Y.encodeStateAsUpdate(s.room.doc);
             await saveCandidate(id,s.epoch,this.name,bytes);
+            observe('candidateSaved');
             s.candidate = createHash('sha256').update(bytes).digest('hex');
           }
         }
-      }).catch(() => console.error('[collab-server] Candidate upload failed',id))
+      }).catch(() => { observe('candidateFailed'); console.error('[collab-server] Candidate upload failed'); })
         .finally(() => this.busy.delete(id));
     }
   }

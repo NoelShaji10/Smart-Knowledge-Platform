@@ -12,7 +12,7 @@ import { DocumentNavigationContext } from '../contexts/DocumentNavigationContext
 // @ts-expect-error global IS_REACT_ACT_ENVIRONMENT
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-const el = React.createElement as any;
+const el = React.createElement as (component: React.ElementType, props?: object | null, ...children: React.ReactNode[]) => React.ReactElement;
 
 const mockShowToast = vi.fn();
 vi.mock('@/components/ui', async () => {
@@ -94,7 +94,7 @@ describe('Task 4: Mutation Failure and Rollback', () => {
       currentDocs = currentDocs.map((d) => (d.id === doc.id ? doc : d));
     });
 
-    const mockNavContext: any = {
+    const mockNavContext = {
       workspaceId: 'ws-1',
       documents: currentDocs,
       activeDocuments: currentDocs,
@@ -108,7 +108,7 @@ describe('Task 4: Mutation Failure and Rollback', () => {
       getAncestors: vi.fn().mockReturnValue([]),
     };
 
-    const mockWsContext: any = {
+    const mockWsContext = {
       activeWorkspace: { id: 'ws-1', name: 'Test WS', slug: 'test' },
       userRole: 'editor',
     };
@@ -185,14 +185,13 @@ describe('Task 4: Mutation Failure and Rollback', () => {
   });
 
   it('CreateDocumentModal prevents duplicate submissions and does not toast success on failure', async () => {
-    let resolveCreate: (val: any) => void;
-    let rejectCreate: (val: any) => void;
-    const createPromise = new Promise((resolve, reject) => {
-      resolveCreate = resolve;
+
+    let rejectCreate: (val: unknown) => void;
+    const createPromise = new Promise<Awaited<ReturnType<typeof api.createDocument>>>((_resolve, reject) => {
       rejectCreate = reject;
     });
 
-    vi.mocked(api.createDocument).mockImplementationOnce(() => createPromise as any);
+    vi.mocked(api.createDocument).mockImplementationOnce(() => createPromise);
 
     const onCreated = vi.fn();
     const onClose = vi.fn();

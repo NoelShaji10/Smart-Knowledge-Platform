@@ -236,7 +236,8 @@ describe('Phase 5 T1 — Core Document Lifecycle Repair Tests', () => {
     let autosaveTriggered = false;
 
     const isCollaborative = true;
-    const handleEditorUpdate = ({ html }: { html: string }) => {
+    const handleEditorUpdate = (_update: { html: string }) => {
+      void _update;
       if (isCollaborative) return;
       autosaveTriggered = true;
     };
@@ -701,7 +702,7 @@ describe('Phase 5 T1 — Real DocumentEditor Collaborative Title Persistence Tes
       document: updatedServerDoc,
     });
 
-    const eventsReceived: any[] = [];
+    const eventsReceived: { title: string; id: string }[] = [];
     const handleDocUpdated = (e: Event) => {
       const customEvt = e as CustomEvent<{ document: Document }>;
       eventsReceived.push(customEvt.detail?.document);

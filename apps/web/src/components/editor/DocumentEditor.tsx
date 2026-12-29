@@ -132,7 +132,7 @@ export function DocumentEditor({
 
           if (nextPending !== null && nextPending !== titleToSend) {
             await executeTitleSave(nextPending);
-          } else {
+          } else if (!titleDebounceTimerRef.current) {
             titleInterrupted.current = false;
             setCollabTitleSaveState('saved');
             if (typeof window !== 'undefined') {
@@ -212,13 +212,13 @@ export function DocumentEditor({
 
   const handleManualSave = useCallback(() => {
     if (!isEditable || !provider?.canEdit) return;
-    if (titleDebounceTimerRef.current) {
-      clearTimeout(titleDebounceTimerRef.current);
+    if (titleDebounceTimerRef.current || (collabTitleSaveState === 'error' && !titleInterrupted.current)) {
+      if (titleDebounceTimerRef.current) clearTimeout(titleDebounceTimerRef.current);
       titleDebounceTimerRef.current = null;
       queueCollabTitleSave(title);
     }
     flushPersistence();
-  }, [isEditable, provider, title, queueCollabTitleSave, flushPersistence]);
+  }, [isEditable, provider, title, collabTitleSaveState, queueCollabTitleSave, flushPersistence]);
 
   const shortcutsExtension = useMemo(() => {
     return KeyboardShortcutsExtension.configure({
@@ -318,6 +318,10 @@ export function DocumentEditor({
   const hasCollabUnsavedChanges =
     collabPersistenceState === 'editing' ||
     collabPersistenceState === 'saving' ||
+    collabPersistenceState === 'delayed' ||
+    collabPersistenceState === 'error' ||
+    provider?.interrupted ||
+    collabTitleSaveState === 'error' ||
     collabTitleSaveState === 'saving' ||
     pendingTitleToSaveRef.current !== null ||
     inFlightTitlePromiseRef.current !== null;
@@ -349,7 +353,7 @@ export function DocumentEditor({
     }
 
     if (!isCollaborative) return 'readonly';
-    if (provider?.interrupted) return 'error';
+    if (provider?.interrupted || titleInterrupted.current) return 'error';
     if (collabStatus === 'connected' && !editable) return 'readonly';
 
     // 1. Check title save state first
@@ -445,6 +449,11 @@ export function DocumentEditor({
 
         {(provider?.interrupted || titleInterrupted.current) && (
           <p role="alert">Some changes were not confirmed before disconnect. Check the server copy before continuing.</p>
+        )}
+        {isEditable && !titleInterrupted.current && collabTitleSaveState === 'error' && (
+          <p role="alert">The title was not confirmed.{' '}
+            <button type="button" aria-label="Retry title save" onClick={handleManualSave}>Retry title save</button>
+          </p>
         )}
         {/* Document Meta Ribbon */}
         <div className={styles.metaRibbon} aria-label="Document metadata">

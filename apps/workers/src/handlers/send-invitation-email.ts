@@ -1,10 +1,11 @@
+import { observe } from '@knowledge/config';
 import { withSystemContext } from '@knowledge/database';
 import {
   decryptInvitationToken,
   buildInvitationAad,
   generateInvitationEmail,
   getEmailTransport,
-  TokenCryptoError,
+
   SmtpDeliveryError,
 } from '@knowledge/email';
 import { SendInvitationEmailJobPayload } from '@knowledge/jobs';
@@ -57,11 +58,11 @@ export async function handleSendInvitationEmail(
     rawToken = decryptInvitationToken(encryptedToken, undefined, {
       associatedData: aad,
     });
-  } catch (err: any) {
+  } catch (err) {
     logger.error('Failed to decrypt invitation token for delivery', err, {
       invitationId,
       workspaceId,
-      code: err?.code || 'CRYPTO_ERROR',
+      code: (err as { code?: string })?.code || 'CRYPTO_ERROR',
     });
 
     // Permanent cryptographic failure: mark invitation delivery permanently failed in short transaction
@@ -75,6 +76,10 @@ export async function handleSendInvitationEmail(
           updated_at: new Date(),
         })
         .where('id', '=', invitationId)
+        .where('workspace_id', '=', workspaceId)
+        .where('encrypted_token', '=', { ...encryptedToken })
+        .where('email_delivery_status', '=', 'queued')
+        .where('status', '=', 'pending')
         .execute();
     });
 
@@ -89,6 +94,7 @@ export async function handleSendInvitationEmail(
     let sel = db
       .selectFrom('workspace_invitations')
       .where('workspace_invitations.id', '=', invitationId)
+      .where('workspace_invitations.workspace_id', '=', workspaceId)
       .select([
         'workspace_invitations.id',
         'workspace_invitations.workspace_id',
@@ -104,8 +110,8 @@ export async function handleSendInvitationEmail(
         'workspace_invitations.claim_expires_at',
       ]);
 
-    if (typeof (sel as any).forUpdate === 'function') {
-      sel = (sel as any).forUpdate();
+    if (typeof sel.forUpdate === 'function') {
+      sel = sel.forUpdate();
     }
 
     const invitationRow = await sel.executeTakeFirst();
@@ -115,8 +121,8 @@ export async function handleSendInvitationEmail(
     }
 
     // Resolve workspace name and inviter display name without outer joins on FOR UPDATE
-    let workspaceName = (invitationRow as any)?.workspace_name || 'Knowledge Workspace';
-    let inviterName: string | null = (invitationRow as any)?.inviter_name || null;
+    let workspaceName = (invitationRow as { workspace_name?: string; inviter_name?: string })?.workspace_name || 'Knowledge Workspace';
+    let inviterName: string | null = (invitationRow as { workspace_name?: string; inviter_name?: string })?.inviter_name || null;
 
     try {
       const ws = await db
@@ -153,6 +159,9 @@ export async function handleSendInvitationEmail(
     }
 
     // Idempotency: already accepted by provider
+    if (invitation.email_delivery_status === 'permanently_failed') {
+      return { shouldProceed: false, reason: 'TERMINAL_DELIVERY' as const };
+    }
     if (invitation.email_delivery_status === 'accepted_by_provider') {
       return { shouldProceed: false, reason: 'ALREADY_ACCEPTED_BY_PROVIDER' as const };
     }
@@ -197,17 +206,6 @@ export async function handleSendInvitationEmail(
     // Anti-race check: Verify that token has not been replaced/superseded by resend
     const currentTokenHash = computeTokenHash(rawToken);
     if (currentTokenHash !== invitation.token_hash) {
-      await db
-        .updateTable('workspace_invitations')
-        .set({
-          email_delivery_status: 'failed',
-          email_failure_reason: 'TOKEN_SUPERSEDED',
-          email_last_attempt_at: now,
-          updated_at: now,
-        })
-        .where('id', '=', invitationId)
-        .execute();
-
       return { shouldProceed: false, reason: 'TOKEN_SUPERSEDED' as const };
     }
 
@@ -340,6 +338,8 @@ export async function handleSendInvitationEmail(
   });
 
   // 4. Send email via configured transport OUTSIDE database transaction
+  observe('claimed');
+  let accepted = false;
   try {
     const transport = getEmailTransport();
     const result = await transport.send(emailMessage);
@@ -347,6 +347,7 @@ export async function handleSendInvitationEmail(
     if (!result.accepted) {
       throw new Error('Email transport did not accept message');
     }
+    accepted = true;
 
     // 5. Transaction 2: Record provider acceptance conditionally on active claimId & pending status
     const updateResults = await withSystemContext(async (db) => {
@@ -364,6 +365,7 @@ export async function handleSendInvitationEmail(
         })
         .where('id', '=', invitationId)
         .where('claim_id', '=', claimId)
+        .where('token_hash', '=', invitation.token_hash)
         .where('status', '=', 'pending')
         .execute();
     });
@@ -389,12 +391,17 @@ export async function handleSendInvitationEmail(
     });
 
     return { delivered: true };
-  } catch (sendErr: any) {
+  } catch (sendErr) {
+    // A lost final SMTP reply or failed receipt write cannot justify retransmission.
+    const smtp = sendErr instanceof SmtpDeliveryError
+      ? sendErr.cause as { command?: string; responseCode?: number } | undefined : undefined;
+    const ambiguous = accepted || (smtp?.command === 'DATA' && !smtp.responseCode);
     const isRetryable =
-      sendErr instanceof SmtpDeliveryError ? sendErr.isRetryable : true;
-    const originalCode =
+      !ambiguous && (!(sendErr instanceof SmtpDeliveryError) || sendErr.isRetryable);
+    if (ambiguous) observe('manualReview');
+    const originalCode = ambiguous ? 'SMTP_OUTCOME_UNKNOWN' :
       (sendErr instanceof SmtpDeliveryError ? sendErr.originalCode : null) ||
-      sendErr?.code ||
+      (sendErr as { code?: string })?.code ||
       'SEND_ERROR';
 
     const isPermanent = !isRetryable || attemptCount >= 3;
@@ -414,6 +421,8 @@ export async function handleSendInvitationEmail(
         })
         .where('id', '=', invitationId)
         .where('claim_id', '=', claimId)
+        .where('token_hash', '=', invitation.token_hash)
+        .where('status', '=', 'pending')
         .execute();
     });
 

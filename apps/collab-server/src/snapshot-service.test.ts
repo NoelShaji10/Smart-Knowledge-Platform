@@ -128,8 +128,9 @@ describe('T2: Snapshot Service & Persistence', () => {
       const room = await getOrCreateRoom(docId);
       room.doc.getText('content').insert(0, 'Shutdown Content');
 
-      // Simulate connection close -> removeRoomIfEmpty
-      await removeRoomIfEmpty(docId, '00000000-0000-0000-0000-000000000201');
+      // A different participant disconnects last. Only the known writer gets credit.
+      room.lastWriterId = '00000000-0000-0000-0000-000000000201';
+      await removeRoomIfEmpty(docId, '00000000-0000-0000-0000-000000000202');
 
       // Session end already publishes recovery and history atomically.
       expect(persistSpy).not.toHaveBeenCalled();

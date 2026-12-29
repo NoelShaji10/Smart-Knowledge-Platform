@@ -1,3 +1,4 @@
+import { observe } from '@knowledge/config';
 import { configuredCluster, Unavailable } from './cluster';
 import { AccessDispatch, sendProtected } from './access-dispatch';
 import { assertVersionActor, VersionDenied, type VersionGuard } from './version-authority';
@@ -12,7 +13,7 @@ import * as syncProtocol from 'y-protocols/sync';
 import type { WorkspaceRole, DocumentRole } from '@knowledge/types';
 
 import { getEnv } from '@knowledge/config';
-import { documentAccess, lockAccessRevision, withUserContext } from '@knowledge/database';
+import { documentAccess, lockAccessRevision, lockActiveSession, withUserContext } from '@knowledge/database';
 import { verifyAndConsumeTicket, TicketData } from './ticket-verifier';
 import { checkCollabServerHealth } from './health';
 import {
@@ -46,6 +47,11 @@ export function handleIncomingMessage(
   room: Room,
   data: WebSocket.RawData,
 ): void {
+  if (room.isRestoring || room.isClosing) {
+    client.editHandle = undefined;
+    client.ws.close(4009, 'Restore in progress. Reconnect to reload the document.');
+    return;
+  }
   let buf: Uint8Array;
   if (Buffer.isBuffer(data)) {
     buf = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
@@ -76,6 +82,8 @@ export function handleIncomingMessage(
           client.sentSync = true;
           if (encoding.length(encoder) > 1) {
             sendProtected(client, encoding.toUint8Array(encoder));
+            // Viewers need the proof after hydration even when they never send an update.
+            if (client.revisionAcks) sendCurrentPersistence(room, client);
           }
         } else if (
           syncMessageType === syncProtocol.messageYjsSyncStep2 ||
@@ -83,6 +91,7 @@ export function handleIncomingMessage(
         ) {
           // SyncStep2 or Update: Document mutation requested!
           if (!client.canEdit) {
+            observe('frameDenied');
             // VIEWER WRITE ENFORCEMENT: Client does not have write permission on this document.
             // Server DROPS update. Do NOT call readSyncStep2 or readUpdate.
             // Do NOT mutate room.doc.
@@ -136,10 +145,11 @@ export function handleIncomingMessage(
       case MESSAGE_PERSISTENCE: {
         // Client requested persistence flush (e.g. manual Ctrl+S)
         if (!client.canEdit) {
+          observe('frameDenied');
           return;
         }
-        flushRoomPersistence(room).catch((err) => {
-          console.error(`[collab-server] Failed to flush room persistence for ${room.documentId}:`, err);
+        flushRoomPersistence(room).catch(() => {
+          console.error('[collab-server] Room flush failed');
         });
         break;
       }
@@ -178,15 +188,20 @@ export function createCollabServer() {
     try { return await operation; } finally { active.delete(operation); }
   }
   const server = http.createServer(async (req, res) => {
+    if (req.url === '/health/live') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ healthy: true }));
+      return;
+    }
     if (draining) {
       res.writeHead(503, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ draining, ...persistenceHealth() }));
       return;
     }
     if (req.url === '/health') {
-      const health = await checkCollabServerHealth();
-      res.writeHead(health.healthy ? 200 : 503, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ...health, persistence: persistenceHealth() }));
+      const healthy = (await checkCollabServerHealth()).healthy && !draining && !admissionBlocked();
+      res.writeHead(healthy ? 200 : 503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ healthy, persistence: persistenceHealth() }));
       return;
     }
 
@@ -251,18 +266,21 @@ export function createCollabServer() {
           const result = await track(() => cluster ? cluster.command(documentId,action,body,from,run) : run());
           reply(result.status,result.data);
         };
-        const { userId, workspaceId, operationId, versionNumber, trigger = 'manual' } = body;
+        const { userId, workspaceId, operationId, versionNumber, trigger = 'manual', session } = body;
+        if (session !== undefined && (!session || !isId(session.sessionId) ||
+            !Number.isSafeInteger(session.accessExpiresAt))) return invalid();
         if (action === 'edit') {
           const { title, contentText, handle } = body;
           if (!isId(userId) || !isId(workspaceId) || typeof handle !== 'string' || !/^[a-f0-9]{64}$/.test(handle) ||
               (title === undefined && contentText === undefined) ||
               (title !== undefined && (typeof title !== 'string' || !title.length || title.length > 200)) ||
               (contentText !== undefined && typeof contentText !== 'string') ||
-              Object.keys(body).some(k => !['userId','workspaceId','handle','title','contentText'].includes(k))) return invalid();
+              Object.keys(body).some(k => !['userId','workspaceId','handle','title','contentText','session'].includes(k))) return invalid();
+          if (!session) throw new EditDenied();
           return await execute(async proof => ({ status:200, data:{ document:
-            await applyLiveEdit(documentId, { userId, workspaceId, handle, title, contentText },proof) } }));
+            await applyLiveEdit(documentId, { userId, workspaceId, handle, title, contentText, session },proof) } }));
         }
-        const fields = ['userId', 'workspaceId', 'operationId', action === 'restore' ? 'versionNumber' : 'trigger'];
+        const fields = ['userId', 'workspaceId', 'session', 'operationId', action === 'restore' ? 'versionNumber' : 'trigger'];
         if (Object.keys(body).some(k => !fields.includes(k)) || !isId(userId) ||
             (operationId !== undefined && !isId(operationId))) return invalid();
 
@@ -270,7 +288,7 @@ export function createCollabServer() {
         if (action === 'restore' ? !Number.isSafeInteger(versionNumber) || versionNumber < 1 :
             !['manual', 'auto_interval', 'session_end'].includes(trigger)) return invalid();
 
-        const authorize: VersionGuard = db => assertVersionActor(userId, workspaceId, documentId, db);
+        const authorize: VersionGuard = db => assertVersionActor(userId, workspaceId, documentId, db, session ?? {});
         await authorize();
         if (draining) return reply(503, { draining });
         if (action === 'restore') {
@@ -302,10 +320,17 @@ export function createCollabServer() {
   const dispatch = new AccessDispatch();
   server.on('listening', () => dispatch.start());
   server.on('close', () => dispatch.stop());
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024 });
 
   server.on('upgrade', async (request, socket, head) => {
-    if (draining || admissionBlocked()) {
+    const origin = request.headers.origin;
+    if (origin !== undefined && origin !== new URL(getEnv().WEB_APP_URL).origin) {
+      observe('wsRejected');
+      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    if (draining || admissionBlocked() || wss.clients.size >= 1024) {
+      observe('wsRejected');
       socket.end('HTTP/1.1 503 Service Unavailable\r\n\r\n');
       return;
     }
@@ -314,6 +339,7 @@ export function createCollabServer() {
     // Expect route: /ws/doc/:documentId?ticket=:opaqueTicket
     const match = pathname?.match(/^\/ws\/doc\/([^/]+)$/);
     if (!match) {
+      observe('wsRejected');
       socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
       socket.destroy();
       return;
@@ -325,6 +351,7 @@ export function createCollabServer() {
     // 1. Verify ticket before upgrade — handshake rejection if invalid
     const ticketData = await verifyAndConsumeTicket(ticket, documentId);
     if (!ticketData) {
+      observe('wsRejected');
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();
       return;
@@ -333,12 +360,14 @@ export function createCollabServer() {
     // 2. Full Authorization Revalidation & Effective Role Resolution (Fail-Closed)
     try {
       const authResult = await withUserContext(ticketData.userId, async db => {
+        if (!await lockActiveSession(db, ticketData)) return;
         const revision = await lockAccessRevision(db, ticketData.workspaceId);
         if (!revision || revision !== ticketData.accessRevision) return;
         const access = await documentAccess(db, ticketData.workspaceId, [ticketData.documentId]);
         return access.get(ticketData.documentId);
       });
       if (!authResult?.capabilities.canRead) {
+        observe('wsRejected');
         socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
         return;
       }
@@ -349,15 +378,19 @@ export function createCollabServer() {
         effectiveRole: authResult.effectiveRole,
       };
 
-      if (draining) {
+      if (draining || admissionBlocked() || wss.clients.size >= 1024) {
+        observe('wsRejected');
         socket.end('HTTP/1.1 503 Service Unavailable\r\n\r\n');
         return;
       }
       wss.handleUpgrade(request, socket, head, (ws) => {
+        observe('wsOpened');
+        ws.once('close', () => observe('wsClosed'));
         wss.emit('connection', ws, request, authContext);
       });
-    } catch (err) {
+    } catch {
       // FAIL CLOSED: Database error during connection authorization MUST reject connection
+      observe('wsRejected');
       socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n');
       socket.destroy();
       return;
@@ -374,6 +407,8 @@ export function createCollabServer() {
       revisionAcks: parseUrl(request.url || '', true).query.persistence === '1',
       ws,
       userId: authContext.userId,
+      sessionId: authContext.sessionId,
+      accessExpiresAt: authContext.accessExpiresAt,
       workspaceId: authContext.workspaceId,
       documentId: authContext.documentId,
       canEdit: authContext.canEdit,
@@ -385,8 +420,8 @@ export function createCollabServer() {
     let room: Room;
     try {
       room = await track(() => cluster ? cluster.join(clientConn) : getOrCreateRoom(authContext.documentId, clientConn));
-    } catch (err) {
-      console.error(`[collab-server] Failed to load room for document ${authContext.documentId}:`, err);
+    } catch {
+      console.error('[collab-server] Room load failed');
       ws.resume();
       ws.close(1011, 'Internal Server Error loading document room');
       return;
@@ -407,8 +442,8 @@ export function createCollabServer() {
       if (!room.connections.has(clientConn)) return;
       removeConnectionFromRoom(room, clientConn);
       if (draining) return;
-      removeRoomIfEmpty(authContext.documentId, clientConn.canEdit ? authContext.userId : undefined).catch((err) => {
-        console.error(`[collab-server] Error removing room ${authContext.documentId}:`, err);
+      removeRoomIfEmpty(authContext.documentId, clientConn.canEdit ? authContext.userId : undefined).catch(() => {
+        console.error('[collab-server] Room cleanup failed');
       });
     };
 
@@ -429,7 +464,11 @@ export function createCollabServer() {
     draining = true;
     dispatch.stop();
     shutdown = (async () => {
-      const report = setInterval(() => console.warn('[collab-server] Drain blocked', persistenceHealth()), 5000);
+      const started = performance.now();
+      const report = setInterval(() => {
+        observe('drainBlocked');
+        console.warn('[collab-server] Drain blocked', persistenceHealth());
+      }, 5000);
       try {
         await Promise.allSettled([...active]);
         if (cluster) await cluster.drain();
@@ -444,6 +483,7 @@ export function createCollabServer() {
           });
         }
       } finally {
+        observe('drainMs', performance.now() - started);
         clearInterval(report);
       }
     })();
